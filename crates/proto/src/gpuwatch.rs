@@ -292,7 +292,9 @@ impl GpuEventKind {
     /// after the node and GPU.
     pub fn text(&self) -> (&'static str, Vec<String>) {
         match self {
-            GpuEventKind::Xid(code) => ("gpu.xid", vec![code.to_string(), xid_meaning(*code).into()]),
+            GpuEventKind::Xid(code) => {
+                ("gpu.xid", vec![code.to_string(), xid_meaning(*code).into()])
+            }
             GpuEventKind::Ecc {
                 uncorrected,
                 corrected,
@@ -301,7 +303,9 @@ impl GpuEventKind {
                 vec![uncorrected.to_string(), corrected.to_string()],
             ),
             GpuEventKind::Throttle(0) => ("gpu.throttle_ended", vec![]),
-            GpuEventKind::Throttle(mask) => ("gpu.throttle", vec![throttle_names(*mask).join(", ")]),
+            GpuEventKind::Throttle(mask) => {
+                ("gpu.throttle", vec![throttle_names(*mask).join(", ")])
+            }
             GpuEventKind::PcieReplays(n) => ("gpu.pcie", vec![n.to_string()]),
             GpuEventKind::Lost => ("gpu.lost", vec![]),
         }
@@ -411,7 +415,10 @@ mod tests {
             .hardware_errors(),
             1
         );
-        assert_eq!(GpuEventKind::Throttle(NOTABLE_THROTTLE).hardware_errors(), 0);
+        assert_eq!(
+            GpuEventKind::Throttle(NOTABLE_THROTTLE).hardware_errors(),
+            0
+        );
         assert_eq!(
             throttle_names(THROTTLE_HW_THERMAL | 0x4),
             vec!["hardware thermal slowdown"]

@@ -146,7 +146,10 @@ async fn docker_loop(
         }
         if let Some(pid) = container_pid(&bin, &name).await {
             cgroup = Cgroup::of(pid);
-            if let Some(dir) = cgroup.as_ref().and_then(|c| c.v2.clone().or(c.v1_memory.clone())) {
+            if let Some(dir) = cgroup
+                .as_ref()
+                .and_then(|c| c.v2.clone().or(c.v1_memory.clone()))
+            {
                 pids.set_cgroup(dir);
             }
             break;

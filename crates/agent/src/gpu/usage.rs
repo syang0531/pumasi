@@ -74,10 +74,7 @@ impl GpuUsage {
     pub fn processes(&self) -> std::collections::HashMap<u32, crate::gpu::per_task::Procs> {
         #[cfg(windows)]
         {
-            self.win
-                .as_ref()
-                .map(|w| w.processes())
-                .unwrap_or_default()
+            self.win.as_ref().map(|w| w.processes()).unwrap_or_default()
         }
         #[cfg(not(windows))]
         {

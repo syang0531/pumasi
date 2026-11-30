@@ -1042,7 +1042,12 @@ impl State {
 
     /// `pumasi honeypot send` (1.25): a built-in honeypot for one node now,
     /// whatever its trust level, a GPU one with `gpu`.
-    pub fn send_honeypot_now(&mut self, node: &str, executor: Executor, gpu: bool) -> Result<JobId> {
+    pub fn send_honeypot_now(
+        &mut self,
+        node: &str,
+        executor: Executor,
+        gpu: bool,
+    ) -> Result<JobId> {
         let id = self.resolve_node(node)?;
         if self
             .verify

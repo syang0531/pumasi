@@ -1175,8 +1175,7 @@ impl Agent {
                     // queue keeps the newest).
                     if cp_minor >= pumasi_proto::GPU_HEALTH_MINOR {
                         let events = gpu_events.take();
-                        if !events.is_empty()
-                            && out_tx.send(FromAgent::GpuHealth(events)).is_err()
+                        if !events.is_empty() && out_tx.send(FromAgent::GpuHealth(events)).is_err()
                         {
                             break;
                         }

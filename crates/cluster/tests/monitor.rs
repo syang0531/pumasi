@@ -1236,7 +1236,12 @@ async fn a_gpu_with_xid_errors_is_cordoned_until_cleared() {
         .unwrap();
     let note = node.gpus[1].note.clone().unwrap_or_default();
     assert!(note.contains("cordoned"), "{note}");
-    assert!(node.gpus[0].note.as_deref().is_none_or(|n| !n.contains("cordoned")));
+    assert!(
+        node.gpus[0]
+            .note
+            .as_deref()
+            .is_none_or(|n| !n.contains("cordoned"))
+    );
     assert!(
         cluster
             .prometheus_text()
@@ -1248,7 +1253,10 @@ async fn a_gpu_with_xid_errors_is_cordoned_until_cleared() {
         let AdminResponse::Alerts(v) = client.call(AdminOp::Alerts).await.unwrap() else {
             panic!()
         };
-        if v.firing.iter().any(|a| a.rule == "gpu" && a.subject == "gpu-box") {
+        if v.firing
+            .iter()
+            .any(|a| a.rule == "gpu" && a.subject == "gpu-box")
+        {
             break;
         }
         assert!(Instant::now() < deadline, "no gpu alert: {:?}", v.firing);

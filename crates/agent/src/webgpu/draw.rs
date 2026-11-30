@@ -556,7 +556,10 @@ fn copy_of(tex: &wgpu::Texture, region: [u32; 7]) -> std::result::Result<Copy, S
     // Compressed formats (1.25) copy whole blocks: the region starts and
     // ends on block edges, and rows are rows of blocks.
     let (bw, bh) = format.block_dimensions();
-    if !(x.is_multiple_of(bw) && y.is_multiple_of(bh) && w.is_multiple_of(bw) && h.is_multiple_of(bh))
+    if !(x.is_multiple_of(bw)
+        && y.is_multiple_of(bh)
+        && w.is_multiple_of(bw)
+        && h.is_multiple_of(bh))
     {
         return Err(format!(
             "{format:?} is copied in blocks of {bw}x{bh}: the region must start and end on them"

@@ -395,14 +395,32 @@ impl Sampler {
                     .find_map(|(n, size)| lib.get::<ProcsFn>(n).ok().map(|f| (*f, size)))
             };
             let compute_procs = procs([
-                (b"nvmlDeviceGetComputeRunningProcesses_v3\0", NVML_PROCESS_INFO_V2),
-                (b"nvmlDeviceGetComputeRunningProcesses_v2\0", NVML_PROCESS_INFO_V2),
-                (b"nvmlDeviceGetComputeRunningProcesses\0", NVML_PROCESS_INFO_V1),
+                (
+                    b"nvmlDeviceGetComputeRunningProcesses_v3\0",
+                    NVML_PROCESS_INFO_V2,
+                ),
+                (
+                    b"nvmlDeviceGetComputeRunningProcesses_v2\0",
+                    NVML_PROCESS_INFO_V2,
+                ),
+                (
+                    b"nvmlDeviceGetComputeRunningProcesses\0",
+                    NVML_PROCESS_INFO_V1,
+                ),
             ]);
             let graphics_procs = procs([
-                (b"nvmlDeviceGetGraphicsRunningProcesses_v3\0", NVML_PROCESS_INFO_V2),
-                (b"nvmlDeviceGetGraphicsRunningProcesses_v2\0", NVML_PROCESS_INFO_V2),
-                (b"nvmlDeviceGetGraphicsRunningProcesses\0", NVML_PROCESS_INFO_V1),
+                (
+                    b"nvmlDeviceGetGraphicsRunningProcesses_v3\0",
+                    NVML_PROCESS_INFO_V2,
+                ),
+                (
+                    b"nvmlDeviceGetGraphicsRunningProcesses_v2\0",
+                    NVML_PROCESS_INFO_V2,
+                ),
+                (
+                    b"nvmlDeviceGetGraphicsRunningProcesses\0",
+                    NVML_PROCESS_INFO_V1,
+                ),
             ]);
             let proc_util = lib
                 .get::<ProcUtilFn>(b"nvmlDeviceGetProcessUtilization\0")
@@ -432,7 +450,9 @@ impl Sampler {
     /// Each NVIDIA GPU's processes by PCI address (1.25): the memory each
     /// holds and its SM use since the last call.
     pub fn processes(&mut self) -> Vec<(String, super::per_task::Procs)> {
-        use super::per_task::{NVML_UTIL_SAMPLE, nvml_procs, parse_nvml_processes, parse_nvml_samples};
+        use super::per_task::{
+            NVML_UTIL_SAMPLE, nvml_procs, parse_nvml_processes, parse_nvml_samples,
+        };
         let mut out = Vec::new();
         // SAFETY: NVML calls on handles it gave, with buffers of the size
         // it asked for (and a few entries more, for processes that start
@@ -454,7 +474,10 @@ impl Sampler {
                     continue;
                 };
                 let mut running = Vec::new();
-                for (f, size) in [self.compute_procs, self.graphics_procs].into_iter().flatten() {
+                for (f, size) in [self.compute_procs, self.graphics_procs]
+                    .into_iter()
+                    .flatten()
+                {
                     let mut count: c_uint = 0;
                     let rc = f(d, &mut count, std::ptr::null_mut());
                     if rc != NVML_ERROR_INSUFFICIENT_SIZE || count == 0 {

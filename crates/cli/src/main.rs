@@ -3733,7 +3733,10 @@ pub(crate) fn print_runs(v: &JobView, r: &pumasi_proto::attempt::JobRunsView) {
         (ms, peak) => {
             let mut parts = Vec::new();
             if let Some(ms) = ms {
-                parts.push(format!("{} GPU time", pumasi_proto::attempt::format_cpu(ms)));
+                parts.push(format!(
+                    "{} GPU time",
+                    pumasi_proto::attempt::format_cpu(ms)
+                ));
             }
             if let Some(b) = peak {
                 parts.push(format!(
@@ -3788,14 +3791,11 @@ pub(crate) fn print_runs(v: &JobView, r: &pumasi_proto::attempt::JobRunsView) {
     for t in &r.tasks {
         let several = t.attempts.len() > 1;
         let few = r.tasks.len() <= MAX_TASK_LINES;
-        let measured = t
-            .attempts
-            .iter()
-            .any(|a| {
-                a.usage.is_some()
-                    || r.energy_of(t.index, a.attempt).is_some()
-                    || r.gpu_of(t.index, a.attempt).is_some()
-            });
+        let measured = t.attempts.iter().any(|a| {
+            a.usage.is_some()
+                || r.energy_of(t.index, a.attempt).is_some()
+                || r.gpu_of(t.index, a.attempt).is_some()
+        });
         if several || (few && measured) {
             println!("  [{}] attempts:", t.index);
             for a in &t.attempts {

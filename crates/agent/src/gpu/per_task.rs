@@ -125,7 +125,11 @@ pub fn parse_nvml_samples(buf: &[u8], count: usize) -> Vec<(u32, u64, u32)> {
     (0..count)
         .filter_map(|i| {
             let at = i * NVML_UTIL_SAMPLE;
-            Some((u32_at(buf, at)?, u64_at(buf, at + 8)?, u32_at(buf, at + 16)?))
+            Some((
+                u32_at(buf, at)?,
+                u64_at(buf, at + 8)?,
+                u32_at(buf, at + 16)?,
+            ))
         })
         .collect()
 }
@@ -172,11 +176,13 @@ mod fdinfo {
     use super::{MAX_GAP, Procs};
     use crate::gpu::usage::drm::{Totals, parse_fdinfo, utilization};
 
-    /// Each DRM client's counters at the last read, by (PCI address,
-    /// client id).
+    /// Each DRM client's counters, by (PCI address, client id).
+    type Clients = HashMap<(String, String), Totals>;
+
+    /// The clients' counters at the last read.
     #[derive(Default)]
     pub struct Fdinfo {
-        last: Option<(Instant, HashMap<(String, String), Totals>)>,
+        last: Option<(Instant, Clients)>,
     }
 
     impl Fdinfo {
@@ -228,11 +234,11 @@ mod fdinfo {
     pub fn fdinfo_procs(
         files: &[(u32, String)],
         wanted: &HashSet<String>,
-        prev: &HashMap<(String, String), Totals>,
+        prev: &Clients,
         wall: Option<u64>,
-    ) -> (HashMap<String, Procs>, HashMap<(String, String), Totals>) {
+    ) -> (HashMap<String, Procs>, Clients) {
         let mut out: HashMap<String, Procs> = HashMap::new();
-        let mut clients: HashMap<(String, String), Totals> = HashMap::new();
+        let mut clients = Clients::new();
         for (pid, text) in files {
             let Some((pdev, client, t)) = parse_fdinfo(text) else {
                 continue;
@@ -460,10 +466,7 @@ impl GpuMeter {
                     if let Some(m) = mem {
                         s.proc_peak = Some(s.proc_peak.unwrap_or(0).max(m));
                     }
-                    let busy: Option<f64> = mine
-                        .iter()
-                        .filter_map(|p| p.busy)
-                        .reduce(|a, b| a + b);
+                    let busy: Option<f64> = mine.iter().filter_map(|p| p.busy).reduce(|a, b| a + b);
                     if let Some(secs) = secs {
                         // Seen, but idle this interval: no figure is a 0.
                         let b = busy.unwrap_or(0.0).min(1.0);
@@ -567,7 +570,10 @@ mod tests {
             vec![(41233, Some(3_221_225_472)), (41260, Some(524_288_000))]
         );
         let mut samples = Vec::new();
-        for (pid, ts, sm) in [(41233u32, 1_732_950_000_123_456u64, 87u32), (41260, 1_732_950_000_120_001, 6)] {
+        for (pid, ts, sm) in [
+            (41233u32, 1_732_950_000_123_456u64, 87u32),
+            (41260, 1_732_950_000_120_001, 6),
+        ] {
             samples.extend(pid.to_ne_bytes());
             samples.extend([0u8; 4]);
             samples.extend(ts.to_ne_bytes());
@@ -628,21 +634,26 @@ mod tests {
             (6200, intel(0)),
         ];
         let (procs, clients) = fdinfo::fdinfo_procs(&first, &wanted, &HashMap::new(), None);
-        assert_eq!(procs["0000:03:00.0"][&5100].memory_bytes, Some((1 << 30) + (2 << 20)));
+        assert_eq!(
+            procs["0000:03:00.0"][&5100].memory_bytes,
+            Some((1 << 30) + (2 << 20))
+        );
         assert_eq!(procs["0000:03:00.0"][&5100].busy, None);
         assert!(!procs["0000:03:00.0"].contains_key(&5101));
         let second = vec![
             (5100u32, amd(4_000_000_000, 2_097_152)),
             (6200, intel(500_000_000)),
         ];
-        let (procs, _) =
-            fdinfo::fdinfo_procs(&second, &wanted, &clients, Some(5_000_000_000));
+        let (procs, _) = fdinfo::fdinfo_procs(&second, &wanted, &clients, Some(5_000_000_000));
         // 3 s of 5 on the gfx engine; 0.5 s on the render engine.
         assert!((procs["0000:03:00.0"][&5100].busy.unwrap() - 0.6).abs() < 1e-6);
         assert!((procs["0000:00:02.0"][&6200].busy.unwrap() - 0.1).abs() < 1e-6);
         // A client that opened its file since the last read: all its time
         // is new.
-        let third = vec![(7000u32, amd(1_000_000_000, 1024).replace("\t71\n", "\t72\n"))];
+        let third = vec![(
+            7000u32,
+            amd(1_000_000_000, 1024).replace("\t71\n", "\t72\n"),
+        )];
         let (procs, _) = fdinfo::fdinfo_procs(&third, &wanted, &clients, Some(5_000_000_000));
         assert!((procs["0000:03:00.0"][&7000].busy.unwrap() - 0.2).abs() < 1e-6);
     }
@@ -653,7 +664,10 @@ mod tests {
     fn recorded_windows_counters() {
         let nv = "luid_0x00000000_0x0000d1b2";
         let engines = vec![
-            (format!("pid_8812_{nv}_phys_0_eng_1_engtype_Compute_0"), 71.5),
+            (
+                format!("pid_8812_{nv}_phys_0_eng_1_engtype_Compute_0"),
+                71.5,
+            ),
             (format!("pid_8812_{nv}_phys_0_eng_0_engtype_3D"), 2.0),
             (format!("pid_8812_{nv}_phys_0_eng_2_engtype_Copy"), 10.0),
             (format!("pid_1420_{nv}_phys_0_eng_0_engtype_3D"), 3.25),
@@ -662,7 +676,10 @@ mod tests {
         let dedicated = vec![
             (format!("pid_8812_{nv}_phys_0"), 2_684_354_560.0),
             (format!("pid_1420_{nv}_phys_0"), 268_435_456.0),
-            ("pid_8812_luid_0x00000000_0x0000abcd_phys_0".to_string(), 1.0),
+            (
+                "pid_8812_luid_0x00000000_0x0000abcd_phys_0".to_string(),
+                1.0,
+            ),
         ];
         let procs = pdh_procs(&engines, |_| dedicated.as_slice(), &[nv.to_string()]);
         let p = procs[nv][&8812];
@@ -761,7 +778,11 @@ mod tests {
         // Two runs on one GPU, neither seen: nothing to say.
         m.start(task(2), vec![gpu(0)], GpuPids::default(), Some(50));
         m.start(task(3), vec![gpu(0)], GpuPids::default(), Some(50));
-        m.sample(t1 + Duration::from_secs(5), &[metrics(0, 100.0, 4000)], &HashMap::new());
+        m.sample(
+            t1 + Duration::from_secs(5),
+            &[metrics(0, 100.0, 4000)],
+            &HashMap::new(),
+        );
         assert_eq!(m.finish(task(2)), None);
         m.forget(task(3));
         assert!(!m.active());

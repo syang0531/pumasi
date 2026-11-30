@@ -366,7 +366,9 @@ impl Object {
 
 /// The optional features a task's device gets when its adapter has them.
 pub(crate) fn wanted_features() -> wgpu::Features {
-    FEATURES.iter().fold(wgpu::Features::empty(), |a, (f, _)| a | *f)
+    FEATURES
+        .iter()
+        .fold(wgpu::Features::empty(), |a, (f, _)| a | *f)
 }
 
 /// The optional wgpu features a device is opened with, and their proto
@@ -374,7 +376,10 @@ pub(crate) fn wanted_features() -> wgpu::Features {
 const FEATURES: [(wgpu::Features, WebGpuFeature); 7] = [
     (wgpu::Features::SHADER_F16, WebGpuFeature::ShaderF16),
     (wgpu::Features::SUBGROUP, WebGpuFeature::Subgroups),
-    (wgpu::Features::TIMESTAMP_QUERY, WebGpuFeature::TimestampQuery),
+    (
+        wgpu::Features::TIMESTAMP_QUERY,
+        WebGpuFeature::TimestampQuery,
+    ),
     (
         wgpu::Features::FLOAT32_FILTERABLE,
         WebGpuFeature::Float32Filterable,
@@ -782,7 +787,12 @@ fn dispatch(
     if bufs.len() > 64 {
         return Err("at most 64 buffers per dispatch".into());
     }
-    if timed && !s.device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+    if timed
+        && !s
+            .device
+            .features()
+            .contains(wgpu::Features::TIMESTAMP_QUERY)
+    {
         return Err("this GPU has no timestamp-query".into());
     }
     let pipeline = match s.object(shader)? {

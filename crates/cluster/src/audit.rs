@@ -773,7 +773,11 @@ pub fn describe(op: &AdminOp) -> Option<(&'static str, String, String)> {
             format!("{executor}{}", if *gpu { " on a GPU" } else { "" }),
         ),
         GpuCordon { node, gpu, cordon } => (
-            if *cordon { "gpu.cordon" } else { "gpu.uncordon" },
+            if *cordon {
+                "gpu.cordon"
+            } else {
+                "gpu.uncordon"
+            },
             node.clone(),
             format!("GPU {gpu}"),
         ),

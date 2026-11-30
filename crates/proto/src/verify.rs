@@ -1270,9 +1270,7 @@ mod tests {
             let val = |a: &str, regs: &HashMap<String, u64>| -> u64 {
                 match regs.get(a) {
                     Some(v) => *v,
-                    None => a
-                        .parse::<u64>()
-                        .unwrap_or_else(|_| panic!("operand {a}")),
+                    None => a.parse::<u64>().unwrap_or_else(|_| panic!("operand {a}")),
                 }
             };
             let v32 = |a: &str, regs: &HashMap<String, u64>| val(a, regs) as u32;

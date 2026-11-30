@@ -374,6 +374,10 @@ fn router(state: St) -> Router {
             .route("/logout", post(pages::login::logout))
             .route("/lang/{lang}", get(pages::login::set_lang))
             .route("/static/{file}", get(asset))
+            // The web app manifest and service worker (1.23) live at the
+            // root: a worker controls only pages under its own path.
+            .route("/manifest.webmanifest", get(manifest))
+            .route("/sw.js", get(service_worker))
     };
     app.layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(middleware::from_fn_with_state(state.clone(), guard))
@@ -425,12 +429,43 @@ impl Drop for AbortOnDrop {
 const HTMX: &[u8] = include_bytes!("../assets/htmx.min.js");
 const APP_JS: &[u8] = include_bytes!("../assets/app.js");
 const APP_CSS: &[u8] = include_bytes!("../assets/app.css");
+const SW_JS: &[u8] = include_bytes!("../assets/sw.js");
+const MANIFEST: &[u8] = include_bytes!("../assets/manifest.webmanifest");
+const ICON_SVG: &[u8] = include_bytes!("../assets/icon.svg");
+const ICON_192: &[u8] = include_bytes!("../assets/icon-192.png");
+const ICON_512: &[u8] = include_bytes!("../assets/icon-512.png");
+
+async fn manifest() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "application/manifest+json"),
+            (header::CACHE_CONTROL, "public, max-age=3600"),
+        ],
+        MANIFEST,
+    )
+        .into_response()
+}
+
+async fn service_worker() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            // Browsers check for a new worker on every visit.
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        SW_JS,
+    )
+        .into_response()
+}
 
 async fn asset(axum::extract::Path(file): axum::extract::Path<String>) -> Response {
     let (body, mime) = match file.as_str() {
         "htmx.min.js" => (HTMX, "text/javascript; charset=utf-8"),
         "app.js" => (APP_JS, "text/javascript; charset=utf-8"),
         "app.css" => (APP_CSS, "text/css; charset=utf-8"),
+        "icon.svg" => (ICON_SVG, "image/svg+xml"),
+        "icon-192.png" => (ICON_192, "image/png"),
+        "icon-512.png" => (ICON_512, "image/png"),
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
     (

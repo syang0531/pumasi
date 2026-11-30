@@ -737,6 +737,9 @@ pub fn describe(op: &AdminOp) -> Option<(&'static str, String, String)> {
         | JobRuns { .. }
         | Energy { .. }
         | AlertsFull
+        | ScoreHistory { .. }
+        | PushKey
+        | AlertsKnown { .. }
         | ScimView => return None,
         // Unwrapped before anything looks at it.
         FollowerRead(inner) => return describe(inner),

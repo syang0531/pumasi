@@ -391,6 +391,19 @@ impl Notice {
                 self.level,
                 pumasi_proto::audit::rfc3339(self.since_unix)
             ),
+            // What the dashboard's service worker shows (1.23): one notice
+            // per alert and subject, replaced when it fires again or
+            // resolves.
+            WebhookFormat::WebPush => serde_json::json!({
+                "title": self.title(),
+                "body": self.text(),
+                "tag": format!("{}/{}", self.rule, self.subject),
+                "status": self.status,
+                "level": self.level,
+                "url": "/events",
+                "unix": self.unix,
+            })
+            .to_string(),
         }
     }
 }
@@ -423,6 +436,8 @@ pub struct Delivery {
     pub subject: String,
     /// `pumasi webhook test` waits for the answer.
     pub reply: Option<oneshot::Sender<Result<(), String>>>,
+    /// The key Web Push requests are signed with (1.23).
+    pub vapid: Option<std::sync::Arc<crate::webpush::Vapid>>,
 }
 
 #[derive(Default)]
@@ -1197,6 +1212,9 @@ impl State {
 
     pub fn set_webhook(&mut self, w: WebhookSpec) -> Result<()> {
         w.validate()?;
+        if w.format == WebhookFormat::WebPush {
+            self.vapid_key()?;
+        }
         self.store.put_webhook(&w.name, Some(&w))?;
         info!(name = %w.name, target = %redact_url(&w.url), format = %w.format, "webhook set");
         let prev = self.monitor.webhooks.remove(&w.name);
@@ -1261,7 +1279,19 @@ impl State {
             body: n.body(w.spec.format, &w.spec.url),
             subject: n.title(),
             reply,
+            vapid: self.vapid.clone(),
         })
+    }
+
+    /// The VAPID key Web Push requests are signed with, made and stored
+    /// the first time it is needed (1.23).
+    pub fn vapid_key(&mut self) -> Result<std::sync::Arc<crate::webpush::Vapid>> {
+        if let Some(v) = &self.vapid {
+            return Ok(v.clone());
+        }
+        let v = std::sync::Arc::new(crate::webpush::Vapid::load_or_create(&self.store)?);
+        self.vapid = Some(v.clone());
+        Ok(v)
     }
 
     /// How a delivery went (from the webhook worker).
@@ -1289,6 +1319,15 @@ impl State {
     }
 
     fn notify(&mut self, n: Notice) {
+        if self
+            .monitor
+            .webhooks
+            .values()
+            .any(|w| w.spec.format == WebhookFormat::WebPush)
+            && let Err(e) = self.vapid_key()
+        {
+            warn!("no VAPID key for Web Push: {e:#}");
+        }
         for w in self.monitor.webhooks.values() {
             if let Some(tx) = &self.monitor.deliver {
                 let _ = tx.send(Delivery {
@@ -1298,6 +1337,7 @@ impl State {
                     body: n.body(w.spec.format, &w.spec.url),
                     subject: n.title(),
                     reply: None,
+                    vapid: self.vapid.clone(),
                 });
             }
         }
@@ -1955,6 +1995,7 @@ impl State {
         }
         self.save_links(false);
         self.flush_energy();
+        self.flush_scores();
     }
 
     // -- Prometheus -----------------------------------------------------------

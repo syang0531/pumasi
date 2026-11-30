@@ -1,26 +1,29 @@
 //! The upgrade panel on the Nodes page (1.3): the newest published
 //! release, the nodes' versions, and a button that has the control plane
-//! download that release and roll it out (`pumasi upgrade latest`).
+//! download that release and roll it out (`pumasi upgrade latest`). From
+//! 1.23 it also takes your own binaries, for a rollout or a canary, as
+//! `pumasi upgrade rollout` does.
 
 use axum::{
     Form,
-    extract::rejection::FormRejection,
+    extract::{Multipart, rejection::FormRejection},
     http::HeaderMap,
     response::{Html, IntoResponse, Response},
 };
 use maud::{Markup, html};
 use pumasi_proto::{
+    PROTOCOL_VERSION,
     job::parse_duration_ms,
     manage::Selector,
-    msg::{AdminOp, AdminResponse, RolloutView, UpgradeState},
+    msg::{AdminOp, AdminResponse, RELEASE_CHUNK, RolloutView, UpgradeState},
     release::{
         CanaryPhase, CanarySpec, CanaryView, DEFAULT_CANARY_SOAK_SECS, FetchState,
-        LatestReleaseView, is_older,
+        LatestReleaseView, ReleaseFile, detect_target, is_older, read_build_info, sha256,
     },
 };
 
 use super::{Ctx, hx};
-use crate::fmt;
+use crate::{fmt, uploads};
 
 /// The placeholder the Nodes page puts where the panel loads.
 pub fn placeholder(ctx: &Ctx) -> Markup {
@@ -299,12 +302,164 @@ fn markup(ctx: &Ctx, v: &LatestReleaseView, r: &RolloutView, c: Option<&CanaryVi
                     }
                 }
             }
+            (own_binaries(ctx, r, running))
             @if cp_behind {
                 p class="dim" { (l.t(
                     "The control plane and dashboard restart into the new version by themselves once the rollout has settled (the agent on their machine installs it, or the control plane does when its machine has none).",
                     "컨트롤 플레인과 대시보드는 롤아웃이 끝나면 새 버전으로 스스로 재시작합니다(같은 PC의 에이전트가 설치하고, 에이전트가 없으면 컨트롤 플레인이 직접 설치).")) }
             }
         }
+    }
+}
+
+/// Rolling out binaries you built (1.23): files, optional canaries.
+fn own_binaries(ctx: &Ctx, r: &RolloutView, running: bool) -> Markup {
+    let l = ctx.l;
+    if running {
+        return html! {};
+    }
+    html! {
+        details #own-binaries {
+            summary { (l.t("Roll out your own binaries", "직접 만든 바이너리 롤아웃")) }
+            form #own-form class="stack" hx-post="/upgrade/binaries" hx-encoding="multipart/form-data" hx-target="#flash"
+                hx-indicator="#own-busy" hx-disabled-elt="find button[type=submit]"
+                hx-confirm=(l.t("Roll these binaries out to the cluster? Nodes install them one at a time once idle.",
+                                "이 바이너리를 클러스터에 롤아웃할까요? 노드가 한가할 때 하나씩 설치합니다.")) {
+                p class="dim" { (l.t(
+                    "pumasi binaries of any platform (one each), such as a build of your own: the control plane signs them and nodes on that platform install them. Like `pumasi upgrade rollout`.",
+                    "플랫폼마다 하나씩 pumasi 바이너리(직접 빌드한 것 등)를 고르세요. 컨트롤 플레인이 서명하고 같은 플랫폼의 노드가 설치합니다. `pumasi upgrade rollout`과 같습니다."
+                )) }
+                input #own-files type="file" name="files" multiple required;
+                @if r.nodes.len() > 1 {
+                    fieldset class="canary-pick" {
+                        legend { (l.t("Canary (optional): upgrade these first", "카나리(선택): 먼저 업그레이드할 노드")) }
+                        @for n in &r.nodes {
+                            label class="check" { input type="checkbox" name={"canary." (n.name)} value=(n.name); " " (n.name) " " span class="dim" { (n.version) } }
+                        }
+                        div class="row" {
+                            label { (l.t("then wait", "그 뒤 대기")) " " input name="soak" value=(fmt::human_duration(DEFAULT_CANARY_SOAK_SECS)) size="5"; }
+                            label { (l.t("and tasks each", "노드당 작업 수")) " " input name="tasks" type="number" min="0" value="0" size="4"; }
+                            label class="check" { input type="checkbox" name="hold" value="on"; " " (l.t("wait for me to promote", "직접 승격할 때까지 대기")) }
+                        }
+                    }
+                }
+                label class="check" { input type="checkbox" name="force" value="on"; " " (l.t("even if it speaks another protocol", "프로토콜이 달라도 진행")) }
+                div class="row" {
+                    button type="submit" class="warn" { (l.t("Upload and roll out", "올리고 롤아웃")) }
+                    span #own-busy class="busy" { (l.t("Uploading…", "올리는 중…")) }
+                }
+            }
+        }
+    }
+}
+
+/// A binary checked like `pumasi upgrade rollout` checks it.
+pub fn release_file(name: &str, bytes: &[u8], force: bool) -> anyhow::Result<ReleaseFile> {
+    let target = detect_target(bytes)
+        .map_err(|e| anyhow::anyhow!("{name} is not a pumasi binary: {e:#}"))?;
+    let info = read_build_info(bytes).ok_or_else(|| {
+        anyhow::anyhow!(
+            "{name} has no pumasi build marker: not a pumasi binary, or one older than the first release with cluster upgrades"
+        )
+    })?;
+    anyhow::ensure!(
+        info.protocol == PROTOCOL_VERSION || force,
+        "{name} speaks protocol {}, this dashboard {PROTOCOL_VERSION}: check \"even if it speaks another protocol\" to roll it out anyway",
+        info.protocol
+    );
+    Ok(ReleaseFile {
+        target,
+        version: info.version,
+        protocol: info.protocol,
+        sha256: sha256(bytes),
+        size: bytes.len() as u64,
+    })
+}
+
+/// Uploads binaries and starts their rollout (1.23).
+pub async fn upload(ctx: Ctx, headers: HeaderMap, form: Multipart) -> Response {
+    let l = ctx.l;
+    let res = async {
+        let up = uploads::receive(form, "release").await?;
+        anyhow::ensure!(!up.files.is_empty(), "choose the binaries to roll out");
+        let force = up.field("force").is_some();
+        let mut pairs: Vec<(String, String)> = up
+            .fields
+            .iter()
+            .filter(|(k, _)| k.starts_with("canary."))
+            .map(|(_, v)| ("canary".to_string(), v.clone()))
+            .collect();
+        for k in ["soak", "tasks", "hold"] {
+            if let Some(v) = up.field(k) {
+                pairs.push((k.to_string(), v.to_string()));
+            }
+        }
+        let canary = canary_from(&pairs)?;
+        let client = ctx.st.backend.client(ctx.me.secret).await?;
+        let mut files: Vec<ReleaseFile> = Vec::new();
+        for rel in &up.files {
+            let bytes = tokio::fs::read(up.dir.path().join(rel)).await?;
+            let file = release_file(rel, &bytes, force)?;
+            anyhow::ensure!(
+                !files.iter().any(|f| f.target == file.target),
+                "two binaries for {}",
+                file.target
+            );
+            let mut offset = 0usize;
+            loop {
+                let end = (offset + RELEASE_CHUNK as usize).min(bytes.len());
+                let AdminResponse::Uploaded { have } = client
+                    .call(AdminOp::UploadRelease {
+                        sha256: file.sha256,
+                        size: file.size,
+                        offset: offset as u64,
+                        bytes: bytes[offset..end].to_vec(),
+                    })
+                    .await?
+                else {
+                    anyhow::bail!("unexpected response");
+                };
+                // The control plane may already have it.
+                if have >= file.size {
+                    break;
+                }
+                offset = have as usize;
+            }
+            files.push(file);
+        }
+        let summary = files
+            .iter()
+            .map(|f| format!("{} {}", f.target, f.version))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let op = match canary {
+            Some(c) => AdminOp::CanaryRollout {
+                files,
+                force,
+                canary: Box::new(c),
+            },
+            None => AdminOp::Rollout { files, force },
+        };
+        match client.call(op).await? {
+            AdminResponse::Rollout(_) => {}
+            _ => anyhow::bail!("unexpected response"),
+        }
+        anyhow::Ok(summary)
+    }
+    .await;
+    match res {
+        Ok(summary) => {
+            let mut r = ctx.done(format!(
+                "{} {summary}",
+                l.t("Rolling out:", "롤아웃을 시작했습니다:")
+            ));
+            r.headers_mut().insert(
+                "hx-trigger",
+                axum::http::HeaderValue::from_static("refresh, upgrade-changed"),
+            );
+            r
+        }
+        Err(e) => ctx.fail(e, hx(&headers)),
     }
 }
 

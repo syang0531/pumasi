@@ -323,6 +323,18 @@ pub struct VerifyView {
     pub held: Vec<(String, u64)>,
 }
 
+/// A node's score once an hour (1.23): `points` are (the hour's start in
+/// unix seconds, the score then), oldest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScoreSeries {
+    pub node: String,
+    pub name: String,
+    pub points: Vec<(u64, u16)>,
+}
+
+/// The longest score history kept and shown, in days.
+pub const SCORE_HISTORY_DAYS: u32 = 400;
+
 /// A node's score from what went into it. Owner and trusted machines get
 /// full marks for checks; a suspended node scores 0.
 pub fn score(

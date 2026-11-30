@@ -701,9 +701,16 @@ fn print_webhooks(v: &AlertsView) {
     }
 }
 
-/// The alert policy with the true webhook formats (1.22), else the older
-/// view, where Telegram, ntfy and email show as json.
+/// The alert policy with every format this CLI knows (1.23), else the true
+/// formats up to 1.22's, else the older view, where Telegram, ntfy and
+/// email show as json.
 async fn alerts(client: &AdminClient) -> Result<AlertsView> {
+    let known = AdminOp::AlertsKnown {
+        formats: pumasi_proto::monitor::WEBHOOK_FORMATS,
+    };
+    if let Ok(AdminResponse::Alerts(a)) = client.call(known).await {
+        return Ok(*a);
+    }
     if let Ok(AdminResponse::Alerts(a)) = client.call(AdminOp::AlertsFull).await {
         return Ok(*a);
     }
@@ -1093,8 +1100,13 @@ pub async fn webhook(home: &Path, cmd: WebhookCmd) -> Result<i32> {
             if let Err(e) = set {
                 client.close().await;
                 if format.is_new() {
+                    let since = if format == WebhookFormat::WebPush {
+                        "1.23"
+                    } else {
+                        "1.22"
+                    };
                     return Err(e.context(format!(
-                        "this control plane cannot send {format} alerts (they came in 1.22)"
+                        "this control plane cannot send {format} alerts (they came in {since})"
                     )));
                 }
                 return Err(e);

@@ -31,6 +31,7 @@ pub mod rollout;
 pub mod runs;
 pub mod sched;
 pub mod scim;
+pub mod scores;
 pub mod server;
 pub mod sessions;
 pub mod smtp;
@@ -39,5 +40,6 @@ pub mod state;
 pub mod store;
 pub mod transfer;
 pub mod verify;
+pub mod webpush;
 
 pub use server::{ADMIN_TICKET_FILE, AdminClient, Cluster, ClusterConfig, OwnUpgrade};

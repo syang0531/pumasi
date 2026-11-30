@@ -178,6 +178,17 @@ pub async fn new(ctx: Ctx) -> Response {
                     input #priority name="priority" type="number" min="-1000" max="1000" placeholder="0";
                 }
             }
+            // 1.23: retries without editing the job file.
+            div class="row" {
+                div {
+                    label for="retries" { (l.t("Retries", "재시도")) }
+                    input #retries name="retries" type="number" min="0" max=(pumasi_proto::attempt::MAX_RETRIES) placeholder=(l.t("from the job file", "작업 파일대로"));
+                }
+                div {
+                    label for="retry_on" { (l.t("Retry on", "재시도 조건")) }
+                    input #retry_on name="retry_on" placeholder="exit, oom, timeout, error, exit:75";
+                }
+            }
             div class="row" {
                 button type="submit" { (l.t("Submit", "제출")) }
                 span #submit-busy class="busy" { (l.t("Uploading and submitting…", "업로드하고 제출하는 중…")) }
@@ -286,6 +297,34 @@ pub(crate) async fn load_upload(
     }
     if let Some(p) = up.field("priority") {
         sub.priority = p.parse().context("priority must be a whole number")?;
+    }
+    // The form's retries (1.23) take the place of the job file's; its
+    // retry_delay and checkpoint_every stay.
+    if let Some(r) = up.field("retries") {
+        let n: u32 = r
+            .parse()
+            .map_err(|_| anyhow::anyhow!("retries: a whole number"))?;
+        let on: Vec<String> = up
+            .field("retry_on")
+            .unwrap_or("")
+            .split([',', ' '])
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        let delay = sub
+            .run
+            .retry
+            .as_ref()
+            .map(|p| pumasi_proto::job::format_duration_ms(p.delay_ms));
+        let run = pumasi_proto::attempt::JobRun::from_file(
+            Some(n),
+            &on,
+            delay.as_deref().filter(|_| n > 0),
+            None,
+        )?;
+        sub.run.retry = run.retry;
+    } else if up.field("retry_on").is_some() {
+        anyhow::bail!("retry on needs retries");
     }
     if let Some(after) = up.field("after") {
         for a in after.split([',', ' ']).filter(|s| !s.is_empty()) {
@@ -454,6 +493,13 @@ async fn render_detail(ctx: &Ctx, id: &str) -> anyhow::Result<Response> {
                 }
                 @if ctx.me.can_submit() && terminal && s.failed > 0 && runs.is_some() {
                     button class="secondary" #rerun-failed hx-post={"/jobs/" (s.id) "/rerun"} hx-target="#flash" { (l.t("Rerun failed tasks", "실패한 태스크 다시 실행")) }
+                }
+                // 1.23: honeypots from this job's succeeded tasks.
+                @if ctx.me.can_submit() && terminal && s.succeeded > 0 {
+                    button class="secondary" #make-honeypots hx-post="/checks/honeypots" hx-vals=(format!(r#"{{"job": "{}"}}"#, s.id)) hx-target="#flash"
+                        hx-confirm=(l.t("Make honeypots of this job's succeeded tasks (up to 16)? Copies of them are sent to providers once one of your machines has run them again with the same answer.",
+                                        "이 작업의 성공한 태스크(최대 16개)로 함정 작업을 만들까요? 소유자의 기기가 한 번 더 실행해 같은 답이 나오면 제공자에게 보냅니다."))
+                        { (l.t("Make honeypots", "함정 작업 만들기")) }
                 }
                 a class="button secondary" href={"/jobs/" (s.id) "/receipts.json"} download { (l.t("Receipts", "영수증")) }
             }

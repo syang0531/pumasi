@@ -556,6 +556,56 @@
         }
       }
     },
+    "/api/v1/scores": {
+      "get": {
+        "summary": "Every node's score once an hour (1.23)",
+        "description": "A list of `node` (id), `name` and `points`: `[unix, score]` pairs, the hour's start in unix seconds and the score (0 to 1000) the control plane recorded then, oldest first. Nodes that left the cluster are left out.",
+        "tags": [
+          "monitoring"
+        ],
+        "parameters": [
+          {
+            "name": "days",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 400,
+              "default": 7
+            },
+            "description": "Days back, today included"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
     "/api/v1/jobs": {
       "post": {
         "summary": "Submit a job",
@@ -2378,7 +2428,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "description": "Like `pumasi apply`, except that the file may not have schedules (they name job files) or `url_env`, and nothing is pruned. With `dry_run` it only says what would change.",
+        "description": "Like `pumasi apply`, except that a schedule may not name a job file (leave `job` out to keep its job), `url_env` reads only `PUMASI_` variables of the dashboard's environment, and nothing is pruned. With `dry_run` it only says what would change.",
         "requestBody": {
           "required": true,
           "content": {

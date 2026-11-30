@@ -400,17 +400,22 @@ test("push: a test alert reaches the service worker through a push subscription"
     expect(n.body).toContain("test alert");
 
     // The push service hands it to the browser: the worker shows it.
+    // Like a push service, hand it over again until the worker (which
+    // may still be starting) has shown it.
+    await page.evaluate(() => navigator.serviceWorker.ready.then(() => true));
     const cdp = await context.newCDPSession(page);
-    const reg = new Promise((resolve) =>
-      cdp.on("ServiceWorker.workerRegistrationUpdated", (e) => {
-        const r = e.registrations.find((x) => x.scopeURL === state().base + "/" && !x.isDeleted);
-        if (r) resolve(r.registrationId);
-      }),
-    );
+    let registrationId = null;
+    cdp.on("ServiceWorker.workerVersionUpdated", (e) => {
+      const v = e.versions.find((x) => x.scriptURL === state().base + "/sw.js" && x.status === "activated");
+      if (v) registrationId = v.registrationId;
+    });
     await cdp.send("ServiceWorker.enable");
-    const registrationId = await reg;
-    await cdp.send("ServiceWorker.deliverPushMessage", { origin: state().base, registrationId, data: notice });
+    let last = 0;
     const titles = await until("the notification", async () => {
+      if (registrationId !== null && Date.now() - last > 3_000) {
+        last = Date.now();
+        await cdp.send("ServiceWorker.deliverPushMessage", { origin: state().base, registrationId, data: notice });
+      }
       const t = await page.evaluate(async () => {
         const r = await navigator.serviceWorker.ready;
         return (await r.getNotifications()).map((x) => x.title);
@@ -422,7 +427,10 @@ test("push: a test alert reaches the service worker through a push subscription"
     // Removing the webhook stops the notices.
     page.once("dialog", (d) => d.accept());
     await page.locator("li", { hasText: "e2e-phone" }).getByRole("button", { name: "Remove" }).click();
-    await expect(page.locator("#flash .flash.ok")).toContainText("e2e-phone");
+    // The page is shown again without it.
+    await expect(page.locator("li", { hasText: "e2e-phone" })).toHaveCount(0);
+    const alerts = await (await api(request, "/alerts")).json();
+    expect(alerts.webhooks.map((w) => w.name)).not.toContain("e2e-phone");
   } finally {
     server.close();
   }

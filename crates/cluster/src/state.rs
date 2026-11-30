@@ -3528,6 +3528,9 @@ mod tests {
     fn gpu_runs_are_billed_and_receipts_record_them() {
         let mut st = state();
         st.deposit(OWNER_ACCOUNT, 1_000_000, "").unwrap();
+        // No honeypot after the run: a GPU one (1.25) would take the GPU
+        // again, one time in ten for a new provider.
+        st.verify.policy.honeypots = false;
         // A provider whose GPU cannot run the cluster's check: billed at
         // the reference throughput at most.
         let (bob_id, bob_key, mut rx) =

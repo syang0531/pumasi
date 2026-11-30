@@ -349,6 +349,10 @@ impl AlertPolicy {
                     })
                     .unwrap_or_else(off),
             ),
+            (
+                "gpu",
+                "a GPU cordoned after hardware errors (always on)".into(),
+            ),
         ]
     }
 }
@@ -421,6 +425,7 @@ impl AlertPolicy {
                     })
                     .unwrap_or_else(off),
             ),
+            ("gpu", "하드웨어 오류로 격리된 GPU (항상 켜짐)".into()),
         ]
     }
 }
@@ -888,6 +893,7 @@ pub const ALERT_RULES: &[&str] = &[
     "smart",
     "check_mismatch",
     "fan",
+    "gpu",
 ];
 
 /// Other thresholds for the nodes a selector picks (1.6). `None` keeps

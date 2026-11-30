@@ -52,6 +52,8 @@ pub const WEBGPU_IMPORTS: &[&str] = &[
     "bind_group",
     "dispatch_groups",
     "render",
+    // 1.25: timestamps.
+    "dispatch_timed",
 ];
 
 /// Most WebGPU adapters one wasm task may ask for (`gpus = 8`, 1.16).
@@ -77,10 +79,36 @@ pub enum WebGpuFeature {
     ShaderF16,
     /// `enable subgroups;` in WGSL: subgroup operations.
     Subgroups,
+    // 1.25 from here: only sent to and from peers of minor 14
+    // ([`crate::GPU_HEALTH_MINOR`]), since an older one cannot decode them.
+    /// GPU timestamps around dispatches: the `dispatch_timed` import.
+    TimestampQuery,
+    /// Filtering samplers on `r32float`, `rg32float` and `rgba32float`
+    /// textures.
+    Float32Filterable,
+    /// BC (DXT) compressed textures, as desktop GPUs have them.
+    TextureCompressionBc,
+    /// ETC2 and EAC compressed textures (mobile GPUs, Apple Silicon).
+    TextureCompressionEtc2,
+    /// ASTC compressed textures (mobile GPUs, Apple Silicon).
+    TextureCompressionAstc,
 }
 
 impl WebGpuFeature {
-    pub const ALL: [WebGpuFeature; 2] = [WebGpuFeature::ShaderF16, WebGpuFeature::Subgroups];
+    pub const ALL: [WebGpuFeature; 7] = [
+        WebGpuFeature::ShaderF16,
+        WebGpuFeature::Subgroups,
+        WebGpuFeature::TimestampQuery,
+        WebGpuFeature::Float32Filterable,
+        WebGpuFeature::TextureCompressionBc,
+        WebGpuFeature::TextureCompressionEtc2,
+        WebGpuFeature::TextureCompressionAstc,
+    ];
+
+    /// Whether a peer before 1.25 (minor 14) knows it.
+    pub fn before_1_25(&self) -> bool {
+        matches!(self, WebGpuFeature::ShaderF16 | WebGpuFeature::Subgroups)
+    }
 }
 
 impl fmt::Display for WebGpuFeature {
@@ -89,6 +117,11 @@ impl fmt::Display for WebGpuFeature {
         f.write_str(match self {
             WebGpuFeature::ShaderF16 => "shader-f16",
             WebGpuFeature::Subgroups => "subgroups",
+            WebGpuFeature::TimestampQuery => "timestamp-query",
+            WebGpuFeature::Float32Filterable => "float32-filterable",
+            WebGpuFeature::TextureCompressionBc => "texture-compression-bc",
+            WebGpuFeature::TextureCompressionEtc2 => "texture-compression-etc2",
+            WebGpuFeature::TextureCompressionAstc => "texture-compression-astc",
         })
     }
 }
@@ -101,7 +134,8 @@ impl std::str::FromStr for WebGpuFeature {
             .into_iter()
             .find(|f| f.to_string() == s)
             .ok_or_else(|| {
-                anyhow::anyhow!("unknown WebGPU feature {s:?} (shader-f16 or subgroups)")
+                let names: Vec<String> = Self::ALL.iter().map(|f| f.to_string()).collect();
+                anyhow::anyhow!("unknown WebGPU feature {s:?} ({})", names.join(", "))
             })
     }
 }

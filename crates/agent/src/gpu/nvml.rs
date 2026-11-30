@@ -89,7 +89,7 @@ pub(crate) fn mig_gpus(parent: &GpuInfo, parent_sms: u32, slices: &[MigSlice]) -
         .collect()
 }
 
-fn candidates() -> Vec<String> {
+pub(crate) fn candidates() -> Vec<String> {
     if cfg!(windows) {
         let mut v = vec!["nvml.dll".to_string()];
         if let Some(pf) = std::env::var_os("ProgramW6432").or(std::env::var_os("ProgramFiles")) {

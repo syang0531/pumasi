@@ -462,9 +462,29 @@ pub struct JobRunsView {
     /// The job's runs together.
     #[serde(default, deserialize_with = "crate::wire::trailing")]
     pub total_energy: crate::energy::RunEnergy,
+    /// What each attempt did on its GPUs, where its node measured it:
+    /// (task, attempt, GPU use) (1.25).
+    #[serde(default, deserialize_with = "crate::wire::trailing")]
+    pub gpu: Vec<(u32, u32, crate::gpuwatch::RunGpu)>,
 }
 
 impl JobRunsView {
+    /// What one attempt did on its GPUs.
+    pub fn gpu_of(&self, task: u32, attempt: u32) -> Option<&crate::gpuwatch::RunGpu> {
+        self.gpu
+            .iter()
+            .find(|(t, a, _)| *t == task && *a == attempt)
+            .map(|(_, _, g)| g)
+    }
+
+    /// The job's GPU time in all, where measured.
+    pub fn total_gpu_ms(&self) -> Option<u64> {
+        self.gpu
+            .iter()
+            .filter_map(|(_, _, g)| g.busy_ms())
+            .reduce(|a, b| a.saturating_add(b))
+    }
+
     /// What one attempt drew.
     pub fn energy_of(&self, task: u32, attempt: u32) -> Option<&crate::energy::RunEnergy> {
         self.energy

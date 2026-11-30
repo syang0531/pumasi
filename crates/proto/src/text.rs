@@ -275,6 +275,52 @@ pub const TEXTS: &[(&str, &str, &str)] = &[
         "{0} gave a wrong answer to a honeypot task; account {1}'s earnings are held for {2}",
         "{0}이(가) 함정 작업에 틀린 답을 냈습니다. 계정 {1}의 수익을 {2} 동안 보류합니다",
     ),
+    // GPU health (1.25): node, GPU index, GPU name, then the event's own.
+    (
+        "gpu.xid",
+        "GPU {1} ({2}) of {0}: Xid {3} ({4})",
+        "{0}의 GPU {1}({2}): Xid {3} ({4})",
+    ),
+    (
+        "gpu.ecc",
+        "GPU {1} ({2}) of {0}: {3} uncorrected and {4} corrected ECC errors",
+        "{0}의 GPU {1}({2}): 정정 불가 ECC 오류 {3}건, 정정된 오류 {4}건",
+    ),
+    (
+        "gpu.throttle",
+        "GPU {1} ({2}) of {0} is throttled: {3}",
+        "{0}의 GPU {1}({2}) 속도 제한: {3}",
+    ),
+    (
+        "gpu.throttle_ended",
+        "GPU {1} ({2}) of {0} is no longer throttled",
+        "{0}의 GPU {1}({2}) 속도 제한 끝남",
+    ),
+    (
+        "gpu.pcie",
+        "GPU {1} ({2}) of {0}: {3} PCIe replays",
+        "{0}의 GPU {1}({2}): PCIe 재전송 {3}회",
+    ),
+    (
+        "gpu.lost",
+        "GPU {1} ({2}) of {0} is lost (it fell off the bus)",
+        "{0}의 GPU {1}({2})이(가) 사라짐 (버스에서 떨어짐)",
+    ),
+    (
+        "gpu.cordoned",
+        "GPU {1} ({2}) of {0} cordoned after {3} hardware errors; no new runs go to it",
+        "{0}의 GPU {1}({2})을(를) 하드웨어 오류 {3}건 뒤 격리했습니다. 새 실행을 보내지 않습니다",
+    ),
+    (
+        "gpu.cordon",
+        "GPU {1} ({2}) of {0} cordoned by {3}",
+        "{0}의 GPU {1}({2}) 격리 ({3})",
+    ),
+    (
+        "gpu.uncordon",
+        "GPU {1} ({2}) of {0} cleared by {3}",
+        "{0}의 GPU {1}({2}) 격리 해제 ({3})",
+    ),
     // Confidential computing.
     (
         "confidential.keys",
@@ -384,6 +430,11 @@ pub const TEXTS: &[(&str, &str, &str)] = &[
         "alert.fan",
         "fan {1} of {0} stands still at {2} °C",
         "{0}의 팬 {1}이(가) {2} °C에서 멈춤",
+    ),
+    (
+        "alert.gpu",
+        "GPU {1} of {0} is cordoned: {2}",
+        "{0}의 GPU {1} 격리됨: {2}",
     ),
     (
         "alert.smart.failed",

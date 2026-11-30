@@ -553,6 +553,8 @@ pub struct State {
     pub(crate) sched: crate::sched::SchedState,
     /// Honeypots, disk and memory challenges, scores (1.20).
     pub(crate) verify: crate::verify::VerifyState,
+    /// GPU events and cordoned GPUs (1.25).
+    pub(crate) gpu_health: crate::gpuhealth::GpuHealthState,
     /// Attempts, retries waiting out their delay (1.21).
     pub(crate) runs: crate::runs::RunState,
     /// Electricity prices, energy by day, nodes paused for heat (1.22).
@@ -670,6 +672,7 @@ impl State {
             reps: Default::default(),
             sched: Default::default(),
             verify: Default::default(),
+            gpu_health: Default::default(),
             runs: Default::default(),
             energy: Default::default(),
             scores: Default::default(),
@@ -794,6 +797,7 @@ impl State {
         state.load_sso()?;
         state.load_scim()?;
         state.load_verify()?;
+        state.load_gpu_health()?;
         state.load_runs()?;
         state.load_energy()?;
         state.load_scores()?;
@@ -1011,6 +1015,7 @@ impl State {
         self.mgmt.node_config.remove(id);
         self.forget_power(id);
         self.forget_verify(id);
+        self.forget_gpu_health(id);
         self.store.remove_member(id)?;
         self.forget_node_name(id)?;
         if let Some(n) = self.nodes.get_mut(id)
@@ -2697,6 +2702,7 @@ impl State {
                     webgpu: &self.webgpu,
                     extra: &self.webgpu_extra,
                     config: &self.mgmt.node_config,
+                    cordons: &self.gpu_health.cordons,
                 };
                 crate::gpu::pick_gpus(
                     &maps,

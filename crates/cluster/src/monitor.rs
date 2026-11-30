@@ -1543,6 +1543,10 @@ impl State {
                     Text::new("alert.fan", [name.clone(), fan, format!("{t:.0}")]),
                 );
             }
+            // Cordoned GPUs (1.25), until an admin clears them.
+            if let Some(text) = self.gpu_cordon_alert(&m.id, &name) {
+                put("gpu", &name, EventLevel::Critical, text);
+            }
             if p.smart
                 && let Some(s) = m
                     .perf
@@ -2123,6 +2127,12 @@ impl State {
                 "gauge",
                 "The node's score, 0 to 1000 (uptime, checks and honeypots, finished runs); placement prefers higher.",
                 Box::new(|m| self.provider_score(&m.id).map(|s| s.score as f64)),
+            ),
+            (
+                "pumasi_node_gpus_cordoned",
+                "gauge",
+                "The node's GPUs cordoned after hardware errors or by an admin (1.25).",
+                Box::new(|m| Some(self.cordoned_gpus(&m.id).len() as f64)),
             ),
             (
                 "pumasi_node_last_seen_timestamp_seconds",

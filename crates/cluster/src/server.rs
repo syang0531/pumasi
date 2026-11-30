@@ -1564,6 +1564,14 @@ async fn agent_session(shared: Arc<Shared>, conn: Connection) -> Result<()> {
                     let mut st = inner.state();
                     st.on_fans(&node_id, generation, f);
                 }
+                Ok(Some(FromAgent::GpuHealth(events))) => {
+                    let mut st = inner.state();
+                    let cordoned = st.gpu_health.cordons.len();
+                    st.on_gpu_health(&node_id, generation, events);
+                    if st.gpu_health.cordons.len() != cordoned {
+                        st.schedule();
+                    }
+                }
                 Ok(Some(FromAgent::GpuSharing(x))) => {
                     let mut st = inner.state();
                     st.on_gpu_sharing(&node_id, generation, *x);
@@ -3519,6 +3527,28 @@ fn handle_admin(inner: &Inner, caller: &Caller, op: AdminOp) -> AdminResponse {
             let mut st = inner.state();
             st.release_held(&account)?;
             Ok(AdminResponse::Verify(Box::new(st.verify_view())))
+        }
+        AdminOp::HoneypotSend {
+            node,
+            executor,
+            gpu,
+        } => {
+            let mut st = inner.state();
+            st.send_honeypot_now(&node, executor, gpu)?;
+            st.schedule();
+            Ok(AdminResponse::Verify(Box::new(st.verify_view())))
+        }
+        AdminOp::GpuHealth => Ok(AdminResponse::GpuHealth(Box::new(
+            inner.state().gpu_health_view(),
+        ))),
+        AdminOp::GpuCordon { node, gpu, cordon } => {
+            let mut st = inner.state();
+            let by = caller.name().to_string();
+            st.set_gpu_cordon(&node, gpu, cordon, &by)?;
+            if !cordon {
+                st.schedule();
+            }
+            Ok(AdminResponse::GpuHealth(Box::new(st.gpu_health_view())))
         }
         AdminOp::WakeNode { node } => Ok(AdminResponse::Applied(inner.state().wake_node(&node)?)),
         AdminOp::CheckJob { sub, upload_bytes } => {

@@ -2122,6 +2122,7 @@ impl Agent {
                     net,
                     usage: (!run_use.is_empty()).then_some(run_use),
                     energy,
+                    gpu: None,
                 },
             );
             let sent = out_tx.send(FromAgent::Report {

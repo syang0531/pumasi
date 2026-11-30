@@ -739,6 +739,7 @@ pub fn describe(op: &AdminOp) -> Option<(&'static str, String, String)> {
         | AlertsFull
         | ScoreHistory { .. }
         | PushKey
+        | GpuHealth
         | AlertsKnown { .. }
         | ScimView => return None,
         // Unwrapped before anything looks at it.
@@ -762,6 +763,20 @@ pub fn describe(op: &AdminOp) -> Option<(&'static str, String, String)> {
         ),
         HoneypotRemove { id } => ("honeypot.remove", id.to_string(), none()),
         HoneypotRelease { account } => ("honeypot.release", account.clone(), none()),
+        HoneypotSend {
+            node,
+            executor,
+            gpu,
+        } => (
+            "honeypot.send",
+            node.clone(),
+            format!("{executor}{}", if *gpu { " on a GPU" } else { "" }),
+        ),
+        GpuCordon { node, gpu, cordon } => (
+            if *cordon { "gpu.cordon" } else { "gpu.uncordon" },
+            node.clone(),
+            format!("GPU {gpu}"),
+        ),
         Rerun { id, which } => (
             "job.rerun",
             id.to_string(),

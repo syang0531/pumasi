@@ -15,6 +15,7 @@
 
 pub mod cuda;
 pub mod docker_check;
+pub mod health;
 pub mod hwmon;
 pub mod mig;
 pub mod mps;

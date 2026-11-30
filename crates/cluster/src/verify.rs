@@ -28,14 +28,14 @@
 //!   score per node that placement prefers among equal choices.
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use pumasi_proto::{
     ModuleHash,
-    gpu::GpuRequest,
+    gpu::{GpuRequest, GpuVendor},
     job::{DockerSpec, Executor, GpuCapability, JobId, JobSubmission, Limits, TaskInput, Tier},
     monitor::EventLevel,
     msg::{OWNER_ACCOUNT, Outcome, TaskRef, TaskState, ToAgent},
@@ -59,6 +59,8 @@ const HONEYPOTS_META: &str = "honeypots";
 const RUNS_META: &str = "honeypot_runs";
 const NODES_META: &str = "verify_nodes";
 const HELD_META: &str = "honeypot_held";
+/// GPU honeypot jobs among the runs and recent runs (1.25).
+const GPU_META: &str = "honeypot_gpu";
 /// `submitted_by` of honeypot jobs: how they are known after a restart.
 pub(crate) const HONEYPOT_BY: &str = "honeypot";
 /// Honeypot runs kept for `pumasi honeypot`.
@@ -281,6 +283,19 @@ pub(crate) struct VerifyState {
     pub last_tick: Option<Instant>,
     pub last_flush: Option<Instant>,
     pub dirty: bool,
+    /// The honeypot jobs that ran on a GPU (1.25).
+    pub gpu_jobs: BTreeSet<JobId>,
+}
+
+/// What a built-in honeypot runs on (1.25).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BuiltinGpu {
+    /// No GPU: the WASM loop or the shell loop.
+    None,
+    /// A WGSL compute shader through the `pumasi_webgpu` imports.
+    WebGpu,
+    /// A PTX kernel through CUDA in [`pumasi_proto::verify::CUDA_HONEYPOT_IMAGE`].
+    Cuda,
 }
 
 impl Default for VerifyState {
@@ -299,6 +314,7 @@ impl Default for VerifyState {
             last_tick: None,
             last_flush: None,
             dirty: false,
+            gpu_jobs: BTreeSet::new(),
         }
     }
 }
@@ -339,7 +355,29 @@ impl State {
             .unwrap_or_default()
             .into_iter()
             .collect();
+        v.gpu_jobs = self
+            .store
+            .meta_record::<Vec<JobId>>(GPU_META)?
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
         Ok(())
+    }
+
+    /// Keeps the GPU marks of the runs still listed, and writes them down.
+    fn save_gpu_jobs(&mut self) {
+        let v = &mut self.verify;
+        let listed: HashSet<JobId> = v
+            .runs
+            .keys()
+            .copied()
+            .chain(v.recent.iter().map(|r| r.job))
+            .collect();
+        v.gpu_jobs.retain(|j| listed.contains(j));
+        let rows: Vec<&JobId> = v.gpu_jobs.iter().collect();
+        if let Err(e) = self.store.put_meta_record(GPU_META, &rows) {
+            warn!("persist GPU honeypots: {e:#}");
+        }
     }
 
     fn save_honeypots(&self) {
@@ -566,6 +604,7 @@ impl State {
                 .filter(|(_, t)| **t > now)
                 .map(|(a, t)| (a.clone(), *t))
                 .collect(),
+            gpu_runs: self.verify.gpu_jobs.iter().copied().collect(),
         }
     }
 
@@ -877,6 +916,7 @@ impl State {
         limits.timeout_ms = limits.timeout_ms.max(120_000);
         let deterministic = j.meta.deterministic;
         let tolerations = j.meta.sched.tolerations.clone();
+        let asked_gpu = j.meta.gpu.clone();
         // The account's own honeypots of this executor first.
         let own: Vec<u32> = self
             .verify
@@ -887,10 +927,10 @@ impl State {
             })
             .map(|h| h.id)
             .collect();
-        let made = if !own.is_empty() {
+        if !own.is_empty() {
             let id = own[rand::random_range(0..own.len())];
             let h = self.verify.honeypots[&id].clone();
-            self.honeypot_submission(&h).map(|sub| {
+            let made = self.honeypot_submission(&h).map(|sub| {
                 (
                     sub,
                     HoneypotRun {
@@ -901,42 +941,139 @@ impl State {
                         sent_unix: now_unix(),
                     },
                 )
-            })
-        } else {
-            builtin_honeypot(&self.verify.policy, executor, name, limits, deterministic).map(
-                |(sub, answer)| {
-                    (
-                        sub,
-                        HoneypotRun {
-                            honeypot: None,
-                            node: Some(node.to_string()),
-                            answer,
-                            executor,
-                            sent_unix: now_unix(),
-                        },
-                    )
-                },
-            )
-        };
-        let (mut sub, run) = match made {
-            Ok(m) => m,
-            Err(e) => {
-                debug!(node = %node, "no honeypot: {e:#}");
-                return;
-            }
-        };
-        sub.queue_timeout_ms = Some(HONEYPOT_QUEUE_MS);
-        let honeypot = run.honeypot;
-        match self.submit_honeypot(sub, run, Some(node), tolerations) {
-            Ok(id) => {
-                if let Some(h) = honeypot.and_then(|h| self.verify.honeypots.get_mut(&h)) {
-                    h.sent += 1;
-                    self.save_honeypots();
+            });
+            let (mut sub, run) = match made {
+                Ok(m) => m,
+                Err(e) => {
+                    debug!(node = %node, "no honeypot: {e:#}");
+                    return;
                 }
-                debug!(node = %node, job = %id, "honeypot sent");
+            };
+            sub.queue_timeout_ms = Some(HONEYPOT_QUEUE_MS);
+            let gpu = h.gpu.is_some();
+            match self.submit_honeypot(sub, run, Some(node), tolerations) {
+                Ok(job) => {
+                    if let Some(h) = self.verify.honeypots.get_mut(&id) {
+                        h.sent += 1;
+                    }
+                    self.save_honeypots();
+                    if gpu {
+                        self.verify.gpu_jobs.insert(job);
+                        self.save_gpu_jobs();
+                    }
+                    debug!(node = %node, job = %job, "honeypot sent");
+                }
+                Err(e) => debug!(node = %node, "no honeypot: {e:#}"),
             }
+            return;
+        }
+        // A GPU task gets a GPU honeypot (1.25) where there is one for
+        // its executor: WGSL for WebGPU, CUDA for Docker on NVIDIA GPUs.
+        let gpu = match (&asked_gpu, executor) {
+            (None, _) => BuiltinGpu::None,
+            (Some(_), Executor::Wasm) => BuiltinGpu::WebGpu,
+            (Some(r), Executor::Docker) if self.cuda_honeypot_fits(node, r) => BuiltinGpu::Cuda,
+            (Some(_), _) => BuiltinGpu::None,
+        };
+        let vendor = asked_gpu.and_then(|g| g.vendor);
+        match self.send_builtin_honeypot(
+            node,
+            executor,
+            gpu,
+            vendor,
+            name,
+            limits,
+            deterministic,
+            tolerations,
+        ) {
+            Ok(job) => debug!(node = %node, job = %job, "honeypot sent"),
             Err(e) => debug!(node = %node, "no honeypot: {e:#}"),
         }
+    }
+
+    /// Whether a Docker GPU task of request `r` on `node` can be followed
+    /// by a CUDA honeypot: the node has an NVIDIA GPU Docker reaches and
+    /// the task did not ask for another vendor.
+    fn cuda_honeypot_fits(&self, node: &str, r: &GpuRequest) -> bool {
+        r.vendor.is_none_or(|v| v == GpuVendor::Nvidia)
+            && self
+                .node_gpus(node)
+                .iter()
+                .any(|g| g.vendor == GpuVendor::Nvidia && g.docker)
+    }
+
+    /// Sends a built-in honeypot to `node`, kept for it.
+    #[allow(clippy::too_many_arguments)]
+    fn send_builtin_honeypot(
+        &mut self,
+        node: &str,
+        executor: Executor,
+        gpu: BuiltinGpu,
+        vendor: Option<GpuVendor>,
+        name: String,
+        limits: Limits,
+        deterministic: bool,
+        tolerations: Vec<pumasi_proto::manage::Toleration>,
+    ) -> Result<JobId> {
+        let (mut sub, answer) = builtin_honeypot(
+            &self.verify.policy,
+            executor,
+            gpu,
+            vendor,
+            name,
+            limits,
+            deterministic,
+        )?;
+        sub.queue_timeout_ms = Some(HONEYPOT_QUEUE_MS);
+        let run = HoneypotRun {
+            honeypot: None,
+            node: Some(node.to_string()),
+            answer,
+            executor,
+            sent_unix: now_unix(),
+        };
+        let job = self.submit_honeypot(sub, run, Some(node), tolerations)?;
+        if gpu != BuiltinGpu::None {
+            self.verify.gpu_jobs.insert(job);
+            self.save_gpu_jobs();
+        }
+        Ok(job)
+    }
+
+    /// `pumasi honeypot send` (1.25): a built-in honeypot for one node now,
+    /// whatever its trust level, a GPU one with `gpu`.
+    pub fn send_honeypot_now(&mut self, node: &str, executor: Executor, gpu: bool) -> Result<JobId> {
+        let id = self.resolve_member(node)?;
+        if self
+            .verify
+            .runs
+            .values()
+            .any(|r| r.node.as_deref() == Some(id.as_str()))
+        {
+            bail!("{} already has a honeypot in flight", self.node_name(&id));
+        }
+        let kind = match (gpu, executor) {
+            (false, _) => BuiltinGpu::None,
+            (true, Executor::Wasm) => BuiltinGpu::WebGpu,
+            (true, Executor::Docker) => BuiltinGpu::Cuda,
+            (true, e) => bail!("GPU honeypots run as wasm (WebGPU) or docker (CUDA), not {e}"),
+        };
+        let limits = Limits {
+            timeout_ms: 300_000,
+            ..Default::default()
+        };
+        let job = self.send_builtin_honeypot(
+            &id,
+            executor,
+            kind,
+            None,
+            "honeypot".into(),
+            limits,
+            true,
+            Vec::new(),
+        )?;
+        info!(node = %self.node_name(&id), job = %job, gpu, "honeypot sent by hand");
+        Ok(job)
     }
 
     /// The node a honeypot job is kept for.
@@ -1704,11 +1841,13 @@ fn blank_submission(name: String, executor: Executor, limits: Limits) -> JobSubm
     }
 }
 
-/// A built-in honeypot for `executor`, with the name and limits of the
-/// task it follows, and its answer.
+/// A built-in honeypot for `executor` (on a GPU as `gpu` says), with the
+/// name and limits of the task it follows, and its answer.
 fn builtin_honeypot(
     policy: &VerifyPolicy,
     executor: Executor,
+    gpu: BuiltinGpu,
+    vendor: Option<GpuVendor>,
     name: String,
     limits: Limits,
     deterministic: bool,
@@ -1717,8 +1856,42 @@ fn builtin_honeypot(
     let mut sub = blank_submission(name, executor, limits);
     sub.account = Some(OWNER_ACCOUNT.into());
     sub.tasks = vec![TaskInput::default()];
-    let stdout = match executor {
-        Executor::Wasm => {
+    let stdout = match (executor, gpu) {
+        (Executor::Wasm, BuiltinGpu::WebGpu) => {
+            let b = pumasi_proto::verify::builtin_webgpu(seed);
+            sub.module = wat::parse_str(&b.wat).context("built-in GPU honeypot module")?;
+            sub.deterministic = deterministic;
+            sub.gpu = Some(GpuRequest {
+                count: 1,
+                vendor,
+                min_vram_mib: 0,
+            });
+            // Its three pages and its GPU buffer, which counts against
+            // the memory limit too.
+            sub.limits.memory_bytes = sub.limits.memory_bytes.max(64 << 20);
+            b.stdout
+        }
+        (Executor::Docker, BuiltinGpu::Cuda) => {
+            let (command, stdout) = pumasi_proto::verify::builtin_cuda(seed);
+            sub.docker = Some(DockerSpec {
+                image: pumasi_proto::verify::CUDA_HONEYPOT_IMAGE.into(),
+                command,
+                network: false,
+                gpus: None,
+            });
+            sub.gpu = Some(GpuRequest {
+                count: 1,
+                vendor: Some(GpuVendor::Nvidia),
+                min_vram_mib: 0,
+            });
+            // Python and a CUDA context.
+            sub.limits.memory_bytes = sub.limits.memory_bytes.max(512 << 20);
+            stdout
+        }
+        (_, BuiltinGpu::WebGpu | BuiltinGpu::Cuda) => {
+            bail!("no GPU honeypot for {executor} tasks")
+        }
+        (Executor::Wasm, BuiltinGpu::None) => {
             let b = pumasi_proto::verify::builtin_wasm(seed);
             sub.module = wat::parse_str(&b.wat).context("built-in honeypot module")?;
             sub.deterministic = deterministic;
@@ -1726,7 +1899,7 @@ fn builtin_honeypot(
             sub.limits.memory_bytes = sub.limits.memory_bytes.max(1 << 20);
             b.stdout
         }
-        Executor::Docker | Executor::Microvm => {
+        (Executor::Docker | Executor::Microvm, BuiltinGpu::None) => {
             if policy.image.is_empty() {
                 bail!("no image for built-in honeypots");
             }
@@ -1740,7 +1913,7 @@ fn builtin_honeypot(
             sub.limits.memory_bytes = sub.limits.memory_bytes.max(32 << 20);
             stdout
         }
-        Executor::Image => bail!("an image task runs as Docker or a microVM"),
+        (Executor::Image, BuiltinGpu::None) => bail!("an image task runs as Docker or a microVM"),
     };
     let answer = output_digest(&Outcome::Exited(0), &stdout, &[], None);
     Ok((sub, answer))

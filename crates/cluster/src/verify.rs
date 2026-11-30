@@ -1043,7 +1043,7 @@ impl State {
     /// `pumasi honeypot send` (1.25): a built-in honeypot for one node now,
     /// whatever its trust level, a GPU one with `gpu`.
     pub fn send_honeypot_now(&mut self, node: &str, executor: Executor, gpu: bool) -> Result<JobId> {
-        let id = self.resolve_member(node)?;
+        let id = self.resolve_node(node)?;
         if self
             .verify
             .runs
@@ -1860,7 +1860,10 @@ fn builtin_honeypot(
         (Executor::Wasm, BuiltinGpu::WebGpu) => {
             let b = pumasi_proto::verify::builtin_webgpu(seed);
             sub.module = wat::parse_str(&b.wat).context("built-in GPU honeypot module")?;
-            sub.deterministic = deterministic;
+            // GPU wasm jobs are never "deterministic" (their floats differ
+            // from GPU to GPU); this one is integers only, and its answer
+            // is checked all the same.
+            sub.deterministic = false;
             sub.gpu = Some(GpuRequest {
                 count: 1,
                 vendor,

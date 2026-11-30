@@ -200,7 +200,7 @@ impl State {
 
     /// Cordons a node's GPU, or clears it (and forgets its errors).
     pub fn set_gpu_cordon(&mut self, node: &str, gpu: u32, cordon: bool, by: &str) -> Result<()> {
-        let id = self.resolve_member(node)?;
+        let id = self.resolve_node(node)?;
         let name = self.node_name(&id);
         let k = (id.clone(), gpu);
         if cordon {

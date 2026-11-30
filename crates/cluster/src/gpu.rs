@@ -1186,4 +1186,55 @@ mod tests {
             REFERENCE_GPU_GFLOPS
         );
     }
+
+    /// Placement treats a cordoned GPU (1.25) as taken.
+    #[test]
+    fn cordoned_gpus_get_no_runs() {
+        use std::collections::{BTreeMap, HashMap};
+        let mut second = gpu(30_000, 0);
+        second.index = 1;
+        let mut rec = record(gpu(30_000, 0), vec![]);
+        rec.signed.profile.gpus.push(second);
+        let devices = HashMap::from([("n".to_string(), rec)]);
+        let (webgpu, extra, config) = (HashMap::new(), HashMap::new(), HashMap::new());
+        let mut cordons = BTreeMap::new();
+        let req = pumasi_proto::gpu::GpuRequest {
+            count: 1,
+            vendor: None,
+            min_vram_mib: 0,
+        };
+        let pick = |cordons: &BTreeMap<(String, u32), crate::gpuhealth::CordonRecord>| {
+            let maps = GpuMaps {
+                devices: &devices,
+                webgpu: &webgpu,
+                extra: &extra,
+                config: &config,
+                cordons,
+            };
+            pick_gpus(
+                &maps,
+                "n",
+                &req,
+                &GpuExt::default(),
+                Executor::Docker,
+                &GpuUse::default(),
+            )
+        };
+        assert_eq!(pick(&cordons), Some(vec![0]));
+        let cordon = |gpu: u32| crate::gpuhealth::CordonRecord {
+            node: "n".into(),
+            gpu,
+            reason: "3 hardware errors".into(),
+            by: "auto".into(),
+            since_unix: 1,
+        };
+        cordons.insert(("n".to_string(), 0), cordon(0));
+        assert_eq!(pick(&cordons), Some(vec![1]));
+        cordons.insert(("n".to_string(), 1), cordon(1));
+        assert_eq!(pick(&cordons), None);
+        // Another node's cordon changes nothing here.
+        cordons.clear();
+        cordons.insert(("m".to_string(), 0), cordon(0));
+        assert_eq!(pick(&cordons), Some(vec![0]));
+    }
 }

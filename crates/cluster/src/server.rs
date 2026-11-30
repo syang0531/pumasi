@@ -1421,6 +1421,9 @@ async fn agent_session(shared: Arc<Shared>, conn: Connection) -> Result<()> {
                         if let Some(e) = t.energy {
                             st.note_energy(&node_id, generation, report.task, e);
                         }
+                        if let Some(g) = t.gpu {
+                            st.note_gpu(&node_id, generation, report.task, g);
+                        }
                     }
                     // A stored output must be complete in the store and be
                     // what the report says before the result counts.

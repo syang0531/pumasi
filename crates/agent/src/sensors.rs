@@ -26,6 +26,9 @@ pub struct MacSensors {
     pub gpu_power: Option<f32>,
     /// The CPU package, in watts.
     pub cpu_power: Option<f32>,
+    /// The fans (1.24): the SMC's `F0Ac`, `F0Mn`, `F0Mx`, ... on Intel
+    /// and Apple Silicon Macs alike.
+    pub fans: Vec<pumasi_proto::monitor::Fan>,
 }
 
 fn max(a: Option<f32>, b: f32) -> Option<f32> {
@@ -63,6 +66,42 @@ pub mod smc {
     pub const CPU_POWER: &[&str] = &["PCPT", "PCPC", "PC0C", "PCTR"];
     pub const IGPU_POWER: &[&str] = &["PCPG"];
     pub const GPU_POWER: &[&str] = &["PG0R", "PGTR", "PG0C"];
+
+    /// How many fans there are (`ui8`).
+    pub const FAN_COUNT: &str = "FNum";
+    /// More fans than any Mac has.
+    pub const MAX_FANS: usize = 8;
+
+    /// The keys of fan `i`: its speed now, its slowest and fastest (`fpe2`
+    /// on Intel Macs, `flt` on Apple Silicon).
+    pub fn fan_keys(i: usize) -> [String; 3] {
+        [format!("F{i}Ac"), format!("F{i}Mn"), format!("F{i}Mx")]
+    }
+
+    /// The fans the readings have: every `F{i}Ac` there is, in order.
+    pub fn fans(readings: &[Reading]) -> Vec<pumasi_proto::monitor::Fan> {
+        let value = |k: &str| {
+            readings
+                .iter()
+                .find(|r| r.key == k)
+                .and_then(Reading::value)
+                .filter(|v| v.is_finite() && (0.0..100_000.0).contains(v))
+        };
+        let count = value(FAN_COUNT).map_or(MAX_FANS, |n| (n as usize).min(MAX_FANS));
+        (0..count)
+            .filter_map(|i| {
+                let [ac, mn, mx] = fan_keys(i);
+                let rpm = value(&ac)?;
+                let rpm_of = |k: &str| value(k).map(|v| v.round() as u32).filter(|v| *v > 0);
+                Some(pumasi_proto::monitor::Fan {
+                    label: format!("fan {}", i + 1),
+                    rpm: rpm.round() as u32,
+                    min_rpm: rpm_of(&mn),
+                    max_rpm: rpm_of(&mx),
+                })
+            })
+            .collect()
+    }
 
     /// Every key worth asking for.
     pub fn keys() -> impl Iterator<Item = &'static str> {
@@ -213,6 +252,7 @@ pub mod smc {
             gpu_temp: temp(GPU_TEMP),
             gpu_power: power(GPU_POWER),
             cpu_power: power(CPU_POWER),
+            fans: fans(readings),
         }
     }
 }
@@ -342,6 +382,172 @@ pub mod ioreport {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Fans on Linux: hwmon (1.24)
+// ---------------------------------------------------------------------------
+
+pub mod hwmon_fans {
+    //! Linux's hardware monitors list fans as `fanN_input` (rpm) with
+    //! `fanN_label`, `fanN_min` and `fanN_max` beside it, under
+    //! `/sys/class/hwmon/hwmonM`: `applesmc` on an Intel Mac running
+    //! Linux, the board's chip (`nct6775`, `it87`) or the laptop's
+    //! firmware (`thinkpad`, `dell_smm`) on PCs, `amdgpu` for a graphics
+    //! card. `grep -r . /sys/class/hwmon/*/` prints them in the form
+    //! [`parse_grep`] reads, so a machine's output can become a test.
+
+    use std::{collections::BTreeMap, path::Path};
+
+    use pumasi_proto::monitor::Fan;
+
+    /// Each hwmon directory's attributes that matter here: `name` and the
+    /// `fan*` ones.
+    pub type Attrs = BTreeMap<String, BTreeMap<String, String>>;
+
+    fn wanted(attr: &str) -> bool {
+        attr == "name" || attr.starts_with("fan")
+    }
+
+    /// The attributes under `root` (`/` on a real machine).
+    pub fn read(root: &Path) -> Attrs {
+        let mut out = Attrs::new();
+        let Ok(dir) = std::fs::read_dir(root.join("sys/class/hwmon")) else {
+            return out;
+        };
+        for e in dir.flatten() {
+            let hwmon = e.file_name().to_string_lossy().into_owned();
+            let Ok(files) = std::fs::read_dir(e.path()) else {
+                continue;
+            };
+            for f in files.flatten() {
+                let attr = f.file_name().to_string_lossy().into_owned();
+                if !wanted(&attr) {
+                    continue;
+                }
+                if let Ok(v) = std::fs::read_to_string(f.path()) {
+                    out.entry(hwmon.clone())
+                        .or_default()
+                        .insert(attr, v.trim().to_string());
+                }
+            }
+        }
+        out
+    }
+
+    /// The attributes in `grep -r . /sys/class/hwmon/*/` output: lines
+    /// like `/sys/class/hwmon/hwmon2/fan1_input:1798`.
+    pub fn parse_grep(text: &str) -> Attrs {
+        let mut out = Attrs::new();
+        for line in text.lines() {
+            let line = line.trim();
+            let Some((path, value)) = line.split_once(':') else {
+                continue;
+            };
+            let mut parts = path.trim_end_matches('/').rsplit('/');
+            let (Some(attr), Some(hwmon)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            if !hwmon.starts_with("hwmon") || !wanted(attr) {
+                continue;
+            }
+            out.entry(hwmon.to_string())
+                .or_default()
+                .insert(attr.to_string(), value.trim().to_string());
+        }
+        out
+    }
+
+    /// The fans the attributes list, by hwmon directory and number.
+    pub fn fans(attrs: &Attrs) -> Vec<Fan> {
+        let mut out = Vec::new();
+        for (hwmon, a) in attrs {
+            let mut numbers: Vec<u32> = a
+                .keys()
+                .filter_map(|k| k.strip_prefix("fan")?.strip_suffix("_input")?.parse().ok())
+                .collect();
+            numbers.sort_unstable();
+            let name = a.get("name").map_or(hwmon.as_str(), String::as_str);
+            for n in numbers {
+                let num = |what: &str| -> Option<u32> {
+                    a.get(&format!("fan{n}_{what}"))?
+                        .parse::<u64>()
+                        .ok()?
+                        .try_into()
+                        .ok()
+                };
+                let Some(rpm) = num("input").filter(|r| *r < 100_000) else {
+                    continue;
+                };
+                // A fan the driver marks broken still counts: it is the
+                // one worth knowing about.
+                let label = a
+                    .get(&format!("fan{n}_label"))
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty())
+                    .unwrap_or_else(|| format!("{name} fan {n}"));
+                out.push(Fan {
+                    label,
+                    rpm,
+                    min_rpm: num("min").filter(|v| *v > 0),
+                    max_rpm: num("max").filter(|v| *v > 0),
+                });
+            }
+        }
+        out
+    }
+
+    /// The lines `pumasi sensors --raw` prints on Linux, in the form
+    /// [`parse_grep`] reads.
+    pub fn lines(attrs: &Attrs) -> Vec<String> {
+        attrs
+            .iter()
+            .flat_map(|(hwmon, a)| {
+                a.iter()
+                    .map(move |(k, v)| format!("/sys/class/hwmon/{hwmon}/{k}:{v}"))
+            })
+            .collect()
+    }
+
+    /// Reads a machine's fans over time. Board chips list headers with
+    /// nothing plugged in as fans at 0 rpm, so a hwmon fan shows only once
+    /// it has been seen turning.
+    #[derive(Debug)]
+    pub struct Reader {
+        root: std::path::PathBuf,
+        turned: std::collections::BTreeSet<String>,
+    }
+
+    impl Default for Reader {
+        fn default() -> Self {
+            Self::with_root("/")
+        }
+    }
+
+    impl Reader {
+        pub fn with_root(root: impl Into<std::path::PathBuf>) -> Self {
+            Self {
+                root: root.into(),
+                turned: Default::default(),
+            }
+        }
+
+        pub fn read(&mut self) -> Vec<Fan> {
+            self.filter(fans(&read(&self.root)))
+        }
+
+        /// The fans that have turned since this reader started.
+        pub fn filter(&mut self, all: Vec<Fan>) -> Vec<Fan> {
+            for f in &all {
+                if f.rpm > 0 {
+                    self.turned.insert(f.label.clone());
+                }
+            }
+            all.into_iter()
+                .filter(|f| self.turned.contains(&f.label))
+                .collect()
+        }
+    }
+}
+
 /// Reads the Mac's sensors; elsewhere reads nothing.
 pub struct Reader {
     #[cfg(target_os = "macos")]
@@ -406,11 +612,8 @@ mod mac {
         pub fn new() -> Self {
             // Intel Macs: the SMC has it all. Apple Silicon: IOReport for
             // power, the HID sensors (sysinfo) for temperatures.
-            let smc = if cfg!(target_arch = "x86_64") {
-                smc_io::Smc::open()
-            } else {
-                None
-            };
+            // Apple Silicon has an SMC too, read for its fans only.
+            let smc = smc_io::Smc::open();
             let ioreport = if cfg!(target_arch = "aarch64") {
                 ior::Sampler::open()
             } else {
@@ -427,7 +630,24 @@ mod mac {
             let Some(s) = self.smc.as_mut() else {
                 return Vec::new();
             };
-            smc::keys().filter_map(|k| s.read(k)).collect()
+            // Temperatures and power from the SMC on Intel Macs only; the
+            // keys mean other things on Apple Silicon.
+            let mut out: Vec<smc::Reading> = if cfg!(target_arch = "x86_64") {
+                smc::keys().filter_map(|k| s.read(k)).collect()
+            } else {
+                Vec::new()
+            };
+            // The fans (1.24), on both.
+            let count = s.read(smc::FAN_COUNT);
+            let n = count
+                .as_ref()
+                .and_then(smc::Reading::value)
+                .map_or(0, |n| (n as usize).min(smc::MAX_FANS));
+            out.extend(count);
+            for i in 0..n {
+                out.extend(smc::fan_keys(i).iter().filter_map(|k| s.read(k)));
+            }
+            out
         }
 
         /// The energy since the last call, as channels.
@@ -872,7 +1092,10 @@ mod tests {
   PCPG  [sp96]  0.5 (bytes 00 20)
   PCPT  [sp96]  12.1 (bytes 03 06)
   PG0R  [sp87]  21.2 (bytes 0a 9a)
+  FNum  [ui8 ]  1 (bytes 01)
   F0Ac  [fpe2]  1199 (bytes 12 bc)
+  F0Mn  [fpe2]  1200 (bytes 12 c0)
+  F0Mx  [fpe2]  2700 (bytes 2a 30)
   #KEY  [ui32]  (bytes 00 00 02 1c)
   BAD!  [sp78]  (bytes zz)
 ";
@@ -887,6 +1110,25 @@ TCGC  [flt ]  (bytes 00 00 54 42)
 TG0P  [flt ]  (bytes 00 00 00 00)
 PCPT  [flt ]  (bytes 00 00 a0 41)
 PCPG  [flt ]  (bytes 00 00 40 40)
+FNum  [ui8 ]  (bytes 02)
+F0Ac  [flt ]  (bytes 00 c0 df 44)
+F0Mn  [flt ]  (bytes 00 c0 da 44)
+F0Mx  [flt ]  (bytes 00 c0 b7 45)
+F1Ac  [flt ]  (bytes 00 00 00 00)
+F1Mn  [flt ]  (bytes 00 c0 da 44)
+F1Mx  [flt ]  (bytes 00 c0 b7 45)
+";
+
+    /// The fans of an M1 Pro MacBook Pro at rest: the SMC keeps them
+    /// still (and says nothing of their temperatures).
+    const M1_PRO_SMC_FANS: &str = "
+FNum  [ui8 ]  (bytes 02)
+F0Ac  [flt ]  (bytes 00 00 00 00)
+F0Mn  [flt ]  (bytes 00 00 96 44)
+F0Mx  [flt ]  (bytes 00 c0 b7 45)
+F1Ac  [flt ]  (bytes 00 00 00 00)
+F1Mn  [flt ]  (bytes 00 00 96 44)
+F1Mx  [flt ]  (bytes 00 c0 b7 45)
 ";
 
     /// IOReport's "Energy Model" over one second on an M1 (as
@@ -924,7 +1166,7 @@ CPU Stats | CPU Core Performance States | ms | 999
     #[test]
     fn imac_2014_from_its_smc() {
         let r = smc::parse_dump(IMAC_2014_SMC);
-        assert_eq!(r.len(), 15, "the bad line is skipped: {r:?}");
+        assert_eq!(r.len(), 18, "the bad line is skipped: {r:?}");
         assert_eq!(r[0].line(), "TA0P  [sp78]  (bytes 1b 9a)");
         assert_eq!(smc::parse_dump(&r[0].line()), vec![r[0].clone()]);
         let m = smc::summarize(&r);
@@ -935,6 +1177,45 @@ CPU Stats | CPU Core Performance States | ms | 999
         assert_eq!(m.cpu_power, Some(12.09375));
         assert_eq!(m.igpu_power, Some(0.5));
         assert!((m.gpu_power.unwrap() - 21.2).abs() < 0.01, "{m:?}");
+        assert_eq!(
+            m.fans,
+            vec![pumasi_proto::monitor::Fan {
+                label: "fan 1".into(),
+                rpm: 1199,
+                min_rpm: Some(1200),
+                max_rpm: Some(2700),
+            }]
+        );
+    }
+
+    #[test]
+    fn fans_from_the_smc() {
+        use pumasi_proto::monitor::Fan;
+        let fan = |label: &str, rpm, min, max| Fan {
+            label: label.into(),
+            rpm,
+            min_rpm: Some(min),
+            max_rpm: Some(max),
+        };
+        // A 2017 MacBook Pro: floats, its second fan stopped.
+        assert_eq!(
+            smc::summarize(&smc::parse_dump(MBP_2017_SMC)).fans,
+            vec![fan("fan 1", 1790, 1750, 5880), fan("fan 2", 0, 1750, 5880)]
+        );
+        // An M1 Pro at rest.
+        assert_eq!(
+            smc::fans(&smc::parse_dump(M1_PRO_SMC_FANS)),
+            vec![fan("fan 1", 0, 1200, 5880), fan("fan 2", 0, 1200, 5880)]
+        );
+        // FNum says how many; without it, every F{i}Ac there is.
+        let one = smc::parse_dump(
+            "FNum  [ui8 ]  (bytes 01)\nF0Ac  [fpe2]  (bytes 12 bc)\nF1Ac  [fpe2]  (bytes 12 bc)",
+        );
+        assert_eq!(smc::fans(&one).len(), 1);
+        let no_count = smc::parse_dump("F1Ac  [fpe2]  (bytes 12 bc)");
+        assert_eq!(smc::fans(&no_count)[0].label, "fan 2");
+        assert_eq!(smc::fans(&no_count)[0].min_rpm, None);
+        assert!(smc::fans(&[]).is_empty());
     }
 
     #[test]
@@ -987,6 +1268,87 @@ CPU Stats | CPU Core Performance States | ms | 999
         assert_eq!(ioreport::part_of("NAND CH0 temp"), ioreport::Part::Other);
         assert_eq!(ioreport::part_of("CPU Proximity"), ioreport::Part::Cpu);
         assert_eq!(ioreport::part_of("GPU"), ioreport::Part::Gpu);
+    }
+
+    /// An Intel Mac mini (2012) running Linux, and a PC board (nct6775
+    /// with two empty headers), as `grep -r . /sys/class/hwmon/*/`
+    /// prints them (temperatures and the rest left in, to be skipped).
+    const LINUX_HWMON_FANS: &str = "
+/sys/class/hwmon/hwmon0/name:acpitz
+/sys/class/hwmon/hwmon0/temp1_input:47000
+/sys/class/hwmon/hwmon1/name:applesmc
+/sys/class/hwmon/hwmon1/fan1_input:1798
+/sys/class/hwmon/hwmon1/fan1_label:Master
+/sys/class/hwmon/hwmon1/fan1_manual:0
+/sys/class/hwmon/hwmon1/fan1_max:5500
+/sys/class/hwmon/hwmon1/fan1_min:1800
+/sys/class/hwmon/hwmon1/fan1_output:1800
+/sys/class/hwmon/hwmon1/fan1_safe:0
+/sys/class/hwmon/hwmon1/temp1_input:42250
+/sys/class/hwmon/hwmon1/temp1_label:TA0P
+/sys/class/hwmon/hwmon2/name:nct6775
+/sys/class/hwmon/hwmon2/fan1_input:0
+/sys/class/hwmon/hwmon2/fan1_min:0
+/sys/class/hwmon/hwmon2/fan2_input:1104
+/sys/class/hwmon/hwmon2/fan2_min:0
+/sys/class/hwmon/hwmon2/fan3_input:0
+/sys/class/hwmon/hwmon2/fan3_pulses:2
+/sys/class/hwmon/hwmon2/fan10_input:651
+grep: /sys/class/hwmon/hwmon2/fan3_beep: Permission denied
+";
+
+    #[test]
+    fn linux_fans_from_hwmon() {
+        use pumasi_proto::monitor::Fan;
+        let attrs = hwmon_fans::parse_grep(LINUX_HWMON_FANS);
+        let fans = hwmon_fans::fans(&attrs);
+        let fan = |label: &str, rpm, min, max| Fan {
+            label: label.into(),
+            rpm,
+            min_rpm: min,
+            max_rpm: max,
+        };
+        assert_eq!(
+            fans,
+            vec![
+                fan("Master", 1798, Some(1800), Some(5500)),
+                fan("nct6775 fan 1", 0, None, None),
+                fan("nct6775 fan 2", 1104, None, None),
+                fan("nct6775 fan 3", 0, None, None),
+                fan("nct6775 fan 10", 651, None, None),
+            ]
+        );
+        // What `--raw` prints reads back the same.
+        let again = hwmon_fans::parse_grep(&hwmon_fans::lines(&attrs).join("\n"));
+        assert_eq!(again, attrs);
+        // Empty headers stay out until they turn.
+        let mut r = hwmon_fans::Reader::with_root("/nonexistent");
+        let shown: Vec<String> = r
+            .filter(fans.clone())
+            .into_iter()
+            .map(|f| f.label)
+            .collect();
+        assert_eq!(shown, ["Master", "nct6775 fan 2", "nct6775 fan 10"]);
+        let mut stopped = fans.clone();
+        stopped[0].rpm = 0;
+        let shown = r.filter(stopped);
+        assert_eq!(shown[0], fan("Master", 0, Some(1800), Some(5500)));
+        assert!(r.read().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_fans_from_a_fake_sysfs() {
+        let dir = crate::tempdir::TempDir::new("fans").unwrap();
+        let h = dir.path().join("sys/class/hwmon/hwmon3");
+        std::fs::create_dir_all(&h).unwrap();
+        std::fs::write(h.join("name"), "thinkpad\n").unwrap();
+        std::fs::write(h.join("fan1_input"), "2650\n").unwrap();
+        std::fs::write(h.join("temp1_input"), "50000\n").unwrap();
+        let mut r = hwmon_fans::Reader::with_root(dir.path());
+        let f = r.read();
+        assert_eq!(f.len(), 1);
+        assert_eq!((f[0].label.as_str(), f[0].rpm), ("thinkpad fan 1", 2650));
     }
 
     #[test]

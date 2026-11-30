@@ -4049,6 +4049,14 @@ async fn node_settings_are_written_and_the_agent_restarts_with_them() {
 // PUMASI_TEST_VM_DIR, like the other microVM tests)
 // ---------------------------------------------------------------------------
 
+/// Without snapshots (1.24), so a first task boots cold: the warm gates
+/// time warm guests against a cold boot, and other tests running at the
+/// same time leave snapshots behind.
+fn no_snapshots(mut vm: pumasi_agent::MicrovmConfig) -> pumasi_agent::MicrovmConfig {
+    vm.warm.snapshots = false;
+    vm
+}
+
 fn vm_job(name: &str, script: &str, timeout_ms: u64) -> JobSubmission {
     let mut sub = docker_job(&["sh", "-c", script], vec![TaskInput::default()]);
     sub.name = name.into();
@@ -4079,7 +4087,7 @@ async fn microvm_second_task_of_an_image_starts_warm() {
         .unwrap();
     let a = spawn_join(
         Agent::new(AgentConfig {
-            microvm: Some(vm),
+            microvm: Some(no_snapshots(vm)),
             ..agent_config("warm", 1, tempdir("w"))
         })
         .await
@@ -4103,6 +4111,119 @@ async fn microvm_second_task_of_an_image_starts_warm() {
         runs[1] * 2 < runs[0] && runs[2] * 2 < runs[0],
         "warm runs should take well under half of a cold one: {runs:?} ms"
     );
+
+    client.close().await;
+    a.kill().await;
+    cluster.shutdown().await.unwrap();
+}
+
+/// The 1.24 release gate: a network task starts on a warm guest too (its
+/// card stays closed until the task takes the guest, then the task's
+/// allow list applies), in well under half of a cold boot; and pings go
+/// through the gateway under the same rules: an address on the list
+/// answers (when this host itself can ping it), a private one stays out
+/// even on the list, an unlisted one is refused. Needs a node whose
+/// microVMs have a network (QEMU, or Firecracker as root).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn microvm_network_task_starts_on_a_warm_guest() {
+    let Some(vm) = microvm_config() else {
+        eprintln!("skipping: PUMASI_TEST_VM_DIR is not set");
+        return;
+    };
+    init_tracing();
+    let cluster = start_cluster(tempdir("c")).await.unwrap();
+    let ticket = cluster
+        .create_join_ticket(Duration::from_secs(60), None)
+        .unwrap();
+    let agent = Agent::new(AgentConfig {
+        microvm: Some(no_snapshots(vm)),
+        ..agent_config("warm-net", 1, tempdir("w"))
+    })
+    .await
+    .unwrap();
+    let id = agent.id().to_string();
+    let a = spawn_join(agent, ticket);
+    wait_online(&cluster, 1).await;
+    let mut networked = false;
+    for _ in 0..50 {
+        networked = cluster
+            .status()
+            .nodes
+            .iter()
+            .any(|n| n.id == id && n.microvm_network);
+        if networked {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if !networked {
+        eprintln!(
+            "skipping: this node's microVMs have no network (Firecracker as a user, no QEMU)"
+        );
+        a.kill().await;
+        cluster.shutdown().await.unwrap();
+        return;
+    }
+    let client = admin(&cluster).await;
+    // GitHub's runners cannot ping out at all; then neither can the guest.
+    let host_pings = std::process::Command::new("ping")
+        .args(["-c", "1", "-W", "3", "1.1.1.1"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    let script = "ping -c 1 -W 5 1.1.1.1 >/dev/null 2>&1 && echo ping-ok || echo ping-failed; \
+                  ping -c 1 -W 3 10.9.8.7 >/dev/null 2>&1 || echo private-blocked; \
+                  ping -c 1 -W 3 9.9.9.9 >/dev/null 2>&1 || echo unlisted-blocked";
+    let want = format!(
+        "{}\nprivate-blocked\nunlisted-blocked\n",
+        if host_pings { "ping-ok" } else { "ping-failed" }
+    );
+    let net_job = |name: &str, script: &str| {
+        let mut sub = vm_job(name, script, 120_000);
+        sub.docker.as_mut().unwrap().network = true;
+        sub.net = pumasi_proto::vmnet::NetSpec {
+            allow: pumasi_proto::vmnet::NetSpec::parse_list(&[
+                "1.1.1.1".to_string(),
+                "10.9.8.7".to_string(),
+            ])
+            .unwrap(),
+            mbps: None,
+        };
+        sub.max_attempts = 1;
+        sub
+    };
+    let run = |sub: JobSubmission| {
+        let client = &client;
+        async move {
+            let id = match client.call(AdminOp::submit(sub)).await.unwrap() {
+                AdminResponse::Submitted { id } => id,
+                other => panic!("unexpected {other:?}"),
+            };
+            let view = wait_job(client, id, 600).await;
+            assert_eq!(view.summary.state, JobState::Succeeded, "{view:#?}");
+            assert!(view.network);
+            let out = String::from_utf8_lossy(view.tasks[0].stdout.as_deref().unwrap_or_default())
+                .into_owned();
+            let d = task_details(client, id).await;
+            (out, d[0].run_ms)
+        }
+    };
+    // The start: the first boots its own guest, the next find one warm.
+    let mut runs = Vec::new();
+    for i in 0..3 {
+        let (out, ms) = run(net_job(&format!("warm-net-{i}"), "echo hi")).await;
+        assert_eq!(out, "hi\n");
+        eprintln!("network run {i}: {ms} ms");
+        runs.push(ms);
+    }
+    assert!(
+        runs[1] * 2 < runs[0] && runs[2] * 2 < runs[0],
+        "network runs on a warm guest should take well under half of a cold one: {runs:?} ms"
+    );
+    // The pings, on a warm guest as well.
+    let (out, _) = run(net_job("pings", script)).await;
+    assert_eq!(out, want);
 
     client.close().await;
     a.kill().await;

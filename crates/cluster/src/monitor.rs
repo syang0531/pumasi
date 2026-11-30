@@ -15,9 +15,10 @@ use pumasi_proto::{
     job::{Executor, JobId, MAX_OUTPUT_BYTES},
     monitor::{
         AlertPolicy, AlertText, AlertTuning, AlertTuningView, AlertView, AlertsView,
-        ClusterMetrics, EventLevel, EventView, KeyedEvent, LOG_CHUNK_BYTES, LogChunk, MetricPoint,
-        MetricsView, NodeMetrics, NodeMetricsExtra, NodeMetricsView, Silence, SilenceSpec,
-        WebhookFormat, WebhookSpec, WebhookView, escape_label, human_duration, redact_url,
+        ClusterMetrics, EventLevel, EventView, FAN_HOT_C, FAN_STOPPED_SECS, Fan, KeyedEvent,
+        LOG_CHUNK_BYTES, LogChunk, MetricPoint, MetricsView, NodeMetrics, NodeMetricsExtra,
+        NodeMetricsView, Silence, SilenceSpec, WebhookFormat, WebhookSpec, WebhookView,
+        escape_label, human_duration, redact_url,
     },
     msg::{JobState, TaskRef, TaskState},
     store::format_size,
@@ -96,6 +97,12 @@ pub(crate) struct NodeSeries {
     latest: Option<(u64, NodeMetrics)>,
     /// What came with the latest sample beyond it (1.15).
     pub(crate) extra: Option<NodeMetricsExtra>,
+    /// Its fans as the latest sample found them (1.24).
+    pub(crate) fans: Vec<Fan>,
+    /// Since when (unix) one of them has stood still while the machine
+    /// was at [`FAN_HOT_C`] or hotter, for the `fan` alert: the fan's
+    /// label, and the hottest reading since.
+    pub(crate) fan_stopped: Option<(u64, String, f32)>,
     rates: (u64, u64),
     tiers: Vec<Tier>,
 }
@@ -189,6 +196,8 @@ impl NodeSeries {
         Self {
             latest: None,
             extra: None,
+            fans: Vec::new(),
+            fan_stopped: None,
             rates: (0, 0),
             tiers,
         }
@@ -879,6 +888,50 @@ impl State {
         self.monitor.samples.send_modify(|n| *n += 1);
     }
 
+    /// A node's fans with its latest sample (1.24).
+    pub fn on_fans(&mut self, id: &str, generation: u64, fans: Vec<Fan>) {
+        if !self
+            .nodes
+            .get(id)
+            .is_some_and(|n| n.generation == generation)
+        {
+            return;
+        }
+        let Some(s) = self.monitor.series.get_mut(id) else {
+            return;
+        };
+        let hot = s
+            .latest
+            .as_ref()
+            .and_then(|(_, m)| m.hottest())
+            .filter(|t| *t >= FAN_HOT_C);
+        let still = fans.iter().find(|f| f.rpm == 0);
+        s.fan_stopped = match (still, hot) {
+            (Some(f), Some(t)) => Some(match s.fan_stopped.take() {
+                Some((since, label, was)) if label == f.label => (since, label, was.max(t)),
+                _ => (now_unix(), f.label.clone(), t),
+            }),
+            _ => None,
+        };
+        s.fans = fans;
+    }
+
+    /// Every node's (or one node's) fans, by id (1.24).
+    pub fn fans(&self, node: Option<&str>) -> Vec<(String, Vec<Fan>)> {
+        let only = node.and_then(|n| self.resolve_node(n).ok());
+        let now = now_unix();
+        let mut out: Vec<(String, Vec<Fan>)> = self
+            .monitor
+            .series
+            .iter()
+            .filter(|(id, _)| only.as_ref().is_none_or(|o| *o == **id))
+            .filter(|(_, s)| s.fresh(now).is_some() && !s.fans.is_empty())
+            .map(|(id, s)| (id.clone(), s.fans.clone()))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
     /// What every node (or one) measures beyond [`NodeMetrics`], by id.
     pub fn metrics_extra(&self, node: Option<&str>) -> Vec<(String, NodeMetricsExtra)> {
         let only = node.and_then(|n| self.resolve_node(n).ok());
@@ -1470,6 +1523,24 @@ impl State {
                     &name,
                     EventLevel::Warning,
                     Text::new("alert.temperature", [name.clone(), format!("{t:.0}")]),
+                );
+            }
+            // A fan standing still while the machine is hot (1.24), with
+            // the temperature rule.
+            if temp_c.is_some()
+                && latest.is_some()
+                && let Some((since, fan, t)) = self
+                    .monitor
+                    .series
+                    .get(&m.id)
+                    .and_then(|s| s.fan_stopped.clone())
+                && now.saturating_sub(since) >= FAN_STOPPED_SECS
+            {
+                put(
+                    "fan",
+                    &name,
+                    EventLevel::Warning,
+                    Text::new("alert.fan", [name.clone(), fan, format!("{t:.0}")]),
                 );
             }
             if p.smart
@@ -2332,6 +2403,7 @@ impl State {
             "disk",
             "temperature",
             "smart",
+            "fan",
         ]
         .iter()
         .map(|r| (*r, 0))

@@ -132,7 +132,16 @@ fn boot() {
     }
     // The task's out-of-memory kills must never take the init with them.
     let _ = fs::write("/proc/self/oom_score_adj", "-1000");
-    let mode = cmdline_param(MODE_PARAM).unwrap_or_default();
+    let mut mode = cmdline_param(MODE_PARAM).unwrap_or_default();
+    // Booted to be saved (1.24): wait to be restored, then go on as a warm
+    // guest with whatever disks the restored copy has.
+    if mode == "snap" {
+        if let Err(e) = snap_wait() {
+            log(&e);
+            return;
+        }
+        mode = "pool".into();
+    }
     let disks = match find_disks() {
         Ok(d) => d,
         Err(e) => {
@@ -913,6 +922,95 @@ fn mount_root(d: &Disks) -> R<()> {
 }
 
 // ---------------------------------------------------------------------------
+// Snap mode (snapshots for first tasks, 1.24)
+// ---------------------------------------------------------------------------
+
+/// The virtio disks, `/dev/vda` first.
+fn disk_devices() -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir("/sys/block")
+        .map(|d| {
+            d.filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with("vd"))
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names.into_iter().map(|n| format!("/dev/{n}")).collect()
+}
+
+/// Finds the control disk without caching anything of any disk, says the
+/// VM may be saved, and polls until the host of a restored copy has put a
+/// real control disk there. Then sets the clock and reseeds the random
+/// numbers from its wake block, and drops whatever the kernel cached of
+/// the disks (the saved VM's were placeholders of the same sizes).
+fn snap_wait() -> R<()> {
+    let devices = disk_devices();
+    let control = devices
+        .iter()
+        .find(|d| {
+            read_direct(d, 0, 4096).is_ok_and(|h| h.starts_with(pumasi_guest::SNAP_WAIT_MAGIC))
+        })
+        .cloned()
+        .ok_or("no control disk to wait on")?;
+    // `pumasi_guest::SNAP_READY_LINE`.
+    log("snapshot ready");
+    loop {
+        if read_direct(&control, 0, 4096).is_ok_and(|h| h.starts_with(CONTROL_MAGIC)) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    if let Ok(b) = read_direct(&control, ControlLayout::WAKE_AT, 4096)
+        && let Some((nanos, seed)) = pumasi_guest::parse_wake(&b)
+    {
+        let ts = libc::timespec {
+            tv_sec: (nanos / 1_000_000_000) as _,
+            tv_nsec: (nanos % 1_000_000_000) as _,
+        };
+        if unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &ts) } != 0 {
+            log(&format!(
+                "cannot set the clock: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        reseed(&seed);
+    }
+    for d in &devices {
+        // BLKFLSBUF: write back and drop the device's cached blocks.
+        if let Ok(f) = File::open(d) {
+            use std::os::fd::AsRawFd;
+            unsafe { libc::ioctl(f.as_raw_fd(), 0x1261 as _, 0) };
+        }
+    }
+    Ok(())
+}
+
+/// Mixes `seed` into the kernel's random pool, credited, and makes the
+/// kernel reseed its generator from it now.
+fn reseed(seed: &[u8; 32]) {
+    use std::os::fd::AsRawFd;
+    let Ok(f) = fs::OpenOptions::new().write(true).open("/dev/urandom") else {
+        log("cannot open /dev/urandom");
+        return;
+    };
+    // struct rand_pool_info { int entropy_count; int buf_size; u32 buf[]; }
+    let mut info = Vec::with_capacity(8 + seed.len());
+    info.extend_from_slice(&((seed.len() * 8) as i32).to_ne_bytes());
+    info.extend_from_slice(&(seed.len() as i32).to_ne_bytes());
+    info.extend_from_slice(seed);
+    // RNDADDENTROPY and RNDRESEEDCRNG.
+    let added = unsafe { libc::ioctl(f.as_raw_fd(), 0x4008_5203 as _, info.as_ptr()) };
+    let reseeded = unsafe { libc::ioctl(f.as_raw_fd(), 0x5207 as _) };
+    if added != 0 || reseeded != 0 {
+        log(&format!(
+            "cannot reseed the random numbers: {}",
+            io::Error::last_os_error()
+        ));
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Pool mode (warm microVMs, 1.14)
 // ---------------------------------------------------------------------------
 
@@ -1672,6 +1770,8 @@ fn prepare_root(root: &Path, spec: &RunSpec, uid: u32, gid: u32) -> R<()> {
     loopback_up();
     if let Some(net) = &spec.network {
         network_up(net)?;
+        // Any user may ping (1.24): the gateway passes echo requests on.
+        let _ = fs::write("/proc/sys/net/ipv4/ping_group_range", "0 2147483647");
         if let Some(v6) = &net.v6
             && let Err(e) = network6_up(v6)
         {

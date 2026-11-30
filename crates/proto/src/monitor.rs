@@ -338,6 +338,17 @@ impl AlertPolicy {
                     off()
                 },
             ),
+            (
+                "fan",
+                self.temp_c
+                    .map(|_| {
+                        format!(
+                            "a fan standing still for {} with a sensor at {FAN_HOT_C:.0} °C (on with temperature)",
+                            human_duration(FAN_STOPPED_SECS)
+                        )
+                    })
+                    .unwrap_or_else(off),
+            ),
         ]
     }
 }
@@ -398,6 +409,17 @@ impl AlertPolicy {
                 } else {
                     off()
                 },
+            ),
+            (
+                "fan",
+                self.temp_c
+                    .map(|_| {
+                        format!(
+                            "센서 {FAN_HOT_C:.0} °C 이상에서 팬이 {} 동안 멈춤 (온도 규칙을 따름)",
+                            human_duration(FAN_STOPPED_SECS)
+                        )
+                    })
+                    .unwrap_or_else(off),
             ),
         ]
     }
@@ -865,6 +887,7 @@ pub const ALERT_RULES: &[&str] = &[
     "perf_drop",
     "smart",
     "check_mismatch",
+    "fan",
 ];
 
 /// Other thresholds for the nodes a selector picks (1.6). `None` keeps
@@ -1162,6 +1185,10 @@ pub struct AlertText {
 pub struct MetricsPush {
     pub view: MetricsView,
     pub extra: Vec<(String, NodeMetricsExtra)>,
+    /// Each node's fans (1.24), by node id; nodes without any are left
+    /// out.
+    #[serde(default, deserialize_with = "crate::wire::trailing")]
+    pub fans: Vec<(String, Vec<Fan>)>,
 }
 
 impl MetricsPush {
@@ -1169,6 +1196,51 @@ impl MetricsPush {
     pub fn extra_of(&self, id: &str) -> Option<&NodeMetricsExtra> {
         self.extra.iter().find(|(n, _)| n == id).map(|(_, e)| e)
     }
+
+    /// Node `id`'s fans (1.24).
+    pub fn fans_of(&self, id: &str) -> &[Fan] {
+        self.fans
+            .iter()
+            .find(|(n, _)| n == id)
+            .map_or(&[], |(_, f)| f.as_slice())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1.24: fans
+// ---------------------------------------------------------------------------
+
+/// One fan: the SMC on Macs, hwmon on Linux (`applesmc` on Intel Macs
+/// running Linux, the board's monitor chip on PCs).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fan {
+    /// What the machine calls it (`Exhaust`, `CPU fan`), else `fan 1`.
+    pub label: String,
+    /// Its speed now.
+    pub rpm: u32,
+    /// The slowest and fastest it is set to run, where the machine says.
+    pub min_rpm: Option<u32>,
+    pub max_rpm: Option<u32>,
+}
+
+/// The hottest sensor at which a fan standing still raises the `fan`
+/// alert (1.24), in °C. Apple Silicon laptops keep their fans still well
+/// into the 70s, so it sits above that.
+pub const FAN_HOT_C: f32 = 80.0;
+
+/// How long a fan stands still while the machine is that hot before the
+/// `fan` alert fires, in seconds.
+pub const FAN_STOPPED_SECS: u64 = 60;
+
+/// Fans as `pumasi top` shows them: `1798/2010` rpm, `-` for none.
+pub fn describe_fans(fans: &[Fan]) -> String {
+    if fans.is_empty() {
+        return "-".into();
+    }
+    fans.iter()
+        .map(|f| f.rpm.to_string())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Who a silence from a `cluster.toml` is by ([`Silence::by`]); since

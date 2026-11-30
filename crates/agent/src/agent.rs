@@ -1098,9 +1098,12 @@ impl Agent {
                     tick.tick().await;
                     let n = running.lock().unwrap().len() as u32;
                     let sampler = sampler.clone();
-                    let Ok((m, extra)) =
-                        tokio::task::spawn_blocking(move || sampler.lock().unwrap().sample(n))
-                            .await
+                    let Ok((m, extra, fans)) = tokio::task::spawn_blocking(move || {
+                        let mut s = sampler.lock().unwrap();
+                        let (m, extra) = s.sample(n);
+                        (m, extra, s.fans().to_vec())
+                    })
+                    .await
                     else {
                         continue;
                     };
@@ -1118,6 +1121,13 @@ impl Agent {
                         },
                     );
                     if out_tx.send(FromAgent::Metrics(Box::new(m))).is_err() {
+                        break;
+                    }
+                    // The fans, for a 1.24 control plane (before the extra,
+                    // which ends the sample there).
+                    if cp_minor >= pumasi_proto::FAN_MINOR
+                        && out_tx.send(FromAgent::Fans(fans)).is_err()
+                    {
                         break;
                     }
                     // What goes beyond the metrics, for a 1.15 control

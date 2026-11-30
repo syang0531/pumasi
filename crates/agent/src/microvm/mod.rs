@@ -765,12 +765,16 @@ impl MicrovmExecutor {
         }
         if exec.pool.config.max > 0 {
             pool::spawn_tidier(&exec.pool);
-            // Snapshots for first tasks (1.24): Firecracker and QEMU on
-            // Linux.
-            if cfg!(target_os = "linux")
-                && exec.vmm.backend != Backend::Vz
-                && exec.pool.config.snapshots
-            {
+            // Snapshots for first tasks (1.24): Firecracker on Linux, and
+            // QEMU there without KVM. With KVM, QEMU boots its guest as
+            // fast as it loads a saved one (CI measured 253 ms against
+            // 255), so a snapshot would only take disk.
+            let worth_it = match exec.vmm.backend {
+                Backend::Firecracker => true,
+                Backend::Qemu => !exec.vmm.accelerated,
+                _ => false,
+            };
+            if cfg!(target_os = "linux") && worth_it && exec.pool.config.snapshots {
                 let sizes = snap::DiskSizes {
                     scratch: ext4::rounded_size(
                         SCRATCH_BYTES + MAX_STORE_OUTPUT_BYTES + POOL_INPUT_BYTES,
@@ -2831,7 +2835,7 @@ mod tests {
             return;
         };
         let Some(snaps) = exec.snaps.clone() else {
-            eprintln!("skipping: no snapshots with this backend");
+            eprintln!("skipping: no snapshots here (vz, or QEMU with KVM)");
             return;
         };
         // A 128 MiB task's size, so the run below finds the snapshot.
@@ -2910,7 +2914,8 @@ mod tests {
                 Arc::default(),
             )
             .await;
-        assert_eq!(r.outcome, Outcome::Exited(0), "{r:?}");
+        // The outcome only: a run's result is not for logs.
+        assert_eq!(r.outcome, Outcome::Exited(0));
         let guest: u64 = String::from_utf8_lossy(&r.stdout).trim().parse().unwrap();
         let host = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

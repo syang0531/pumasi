@@ -507,6 +507,12 @@ mod tests {
         }
     }
 
+    /// A pool on an 8 GiB machine with all of it free, whatever this
+    /// machine has free (CI runners can have little).
+    fn roomy(config: WarmConfig) -> Arc<WarmPool> {
+        WarmPool::with_free(config, 8 << 10, Arc::new(|| 8 << 10))
+    }
+
     #[test]
     fn budget_counts_booting_guests_and_one_spare_per_image() {
         let pool = WarmPool::new(
@@ -534,7 +540,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_task_waits_for_the_guest_booting_for_it() {
-        let pool = WarmPool::new(WarmConfig::default(), 8 << 10);
+        let pool = roomy(WarmConfig::default());
         // Nothing booting: no wait.
         let t = std::time::Instant::now();
         assert!(
@@ -613,7 +619,7 @@ mod tests {
 
     #[test]
     fn battery_and_breakage_turn_it_off() {
-        let pool = WarmPool::new(WarmConfig::default(), 8 << 10);
+        let pool = roomy(WarmConfig::default());
         pool.tidy(true);
         assert!(!pool.may_boot(&key("a", 256)));
         pool.tidy(false);

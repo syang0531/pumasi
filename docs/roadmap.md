@@ -1066,7 +1066,8 @@ when they were booted for a network task, since its TAP devices are
 made per guest and cannot be swapped when a snapshot loads, so its
 snapshots and its guests for tasks without a network have none; QEMU and
 Virtualization.framework give every warm guest a card. Snapshots are
-Linux only (Firecracker and QEMU), made the first time a size is needed
+Linux only: Firecracker, and QEMU only without KVM, since with KVM it
+boots as fast as it restores (253 ms against 255 in CI); they are made the first time a size is needed
 rather than ahead of time, keyed by CPUs, memory and the card, and kept
 six at most; images are lengthened (sparsely) to 64 GiB so a restored
 guest sees the size it was saved with, and larger ones boot cold. A

@@ -4482,7 +4482,7 @@ upgrades them together, as before.
 ## Phase 40: MicroVMs and old Intel Macs (1.24)
 
 Release 1.24 lets network tasks start on warm guests, restores first
-tasks from snapshots on Linux, gives waiting guests' memory back, passes
+tasks from snapshots (Firecracker), gives waiting guests' memory back, passes
 pings through the gateway, and reads fans. The code is in the agent's
 `microvm::ctl` (QMP, Firecracker's API, the vz helper's balloon file),
 `microvm::snap` (snapshots), `microvm::ping` (the host side of a ping),
@@ -4524,7 +4524,8 @@ the oldest waiting guest go while free memory is under the reserve.
 
 ### Snapshots
 
-`Snapshots::open` (Linux, Firecracker or QEMU, a pool, `snapshots` on and
+`Snapshots::open` (Linux; Firecracker, or QEMU without KVM, which with
+KVM boots as fast as it restores; a pool, `snapshots` on and
 `PUMASI_VM_SNAPSHOTS` not `0`) keys a directory under `snapshots/` by a
 BLAKE3 hash of the format, the agent's version, the kernel, the guest
 init's name and the VMM binary's path, size and modification time, and
@@ -4689,7 +4690,7 @@ only and work with any control plane.
   modified to keep it in memory passes), and needs direct I/O; the
   score's counters can lose 5 minutes in a failover.
 - MicroVM: tasks with GPUs boot cold, and so do first tasks outside
-  Linux (snapshots are Firecracker and QEMU on Linux only, 1.24);
+  Firecracker (QEMU snapshots only without KVM, 1.24);
   Firecracker's snapshots and its warm guests for tasks without a network
   have no card; QEMU on Windows has no balloon, and vz's is not read
   back; warm guests under Virtualization.framework and WHPX are checked

@@ -104,8 +104,11 @@ status_has() { # role, text
   svc status "$1" | tee "$WORK/status.txt"
   grep -q -e "$2" "$WORK/status.txt"
 }
-cluster_up() { pumasi status | grep -q '^cluster ci-svc'; }
-api_up() { api /status | grep -q '"cluster_name":"ci-svc"'; }
+# grep reads all of its input (no -q): under pipefail, a grep that quits at
+# the first match leaves the writer on a closed pipe, and pumasi then fails
+# with "failed printing to stdout: Broken pipe" (as on macOS in 1.22's CI).
+cluster_up() { pumasi status | grep '^cluster ci-svc' >/dev/null; }
+api_up() { api /status | grep '"cluster_name":"ci-svc"' >/dev/null; }
 
 echo "--- installing the control plane as a service"
 svc install cluster -- --net local --name ci-svc --bind 127.0.0.1:7481

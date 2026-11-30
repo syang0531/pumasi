@@ -132,10 +132,12 @@ wait_until() { # description, command...
   exit 1
 }
 
-cluster_up() { admin status | grep -q '^cluster ci-own'; }
+# grep reads all of its input (no -q), so the writer never meets a closed
+# pipe under pipefail (see service-cluster.sh).
+cluster_up() { admin status | grep '^cluster ci-own' >/dev/null; }
 runs() { [ "$(sha "$BIN")" = "$1" ]; }
 # The dashboard says its version in its stylesheet's URL.
-ui_runs() { curl -fsS "http://127.0.0.1:${2:-$UI_PORT}/login" | grep -qF "app.css?v=$1\""; }
+ui_runs() { curl -fsS "http://127.0.0.1:${2:-$UI_PORT}/login" | grep -F "app.css?v=$1\"" >/dev/null; }
 cp_state() { # version, state text
   admin upgrade status >"$WORK/cps.txt" 2>&1 || return 1
   grep -E "^[0-9a-f]+ +leader +[^ ]+ +${1//+/\\+} +$2" "$WORK/cps.txt"

@@ -42,6 +42,12 @@ ignore = [
   # and goes with a move to jiff. Kept until then, by the owner's choice.
   { id = "RUSTSEC-2026-0543", reason = "unmaintained, no known vulnerability; also pulled in by iroh-blobs, openraft and dcap-qvl" },
   { id = "RUSTSEC-2026-0555", reason = "unmaintained, no known vulnerability; to be replaced together with chrono (jiff)" },
+  # curve25519-dalek 4 (AVX-512 scalar multiplication bug): 4.x builds its
+  # AVX-512 IFMA backend only on a nightly compiler, and Pumasi is built on
+  # stable. It comes in through jsonwebtoken -> ed25519-dalek 2, which needs
+  # 4.x; iroh (node keys) uses 5.1, which has the fix. Revisit when
+  # jsonwebtoken moves to ed25519-dalek 3.
+  { id = "RUSTSEC-2026-0620", reason = "4.x compiles the affected AVX-512 backend only on nightly; built on stable" },
 ]
 
 [licenses]

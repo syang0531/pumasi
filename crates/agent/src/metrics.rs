@@ -40,6 +40,9 @@ pub struct Sampler {
     /// The fans the last sample found.
     fans: Vec<pumasi_proto::monitor::Fan>,
     samples: u64,
+    /// DRM clients for the per-process figures (1.25).
+    #[cfg(target_os = "linux")]
+    fdinfo: crate::gpu::per_task::Fdinfo,
 }
 
 impl Sampler {
@@ -68,7 +71,47 @@ impl Sampler {
             linux_fans: Default::default(),
             fans: Vec::new(),
             samples: 0,
+            #[cfg(target_os = "linux")]
+            fdinfo: Default::default(),
         }
+    }
+
+    /// Each process's figures on each GPU, by index (1.25): NVML for
+    /// NVIDIA and DRM fdinfo for the others on Linux, the performance
+    /// counters of the last sample on Windows.
+    pub fn gpu_processes(&mut self) -> std::collections::HashMap<u32, crate::gpu::per_task::Procs> {
+        let mut out = self.usage.processes();
+        if cfg!(windows) {
+            return out;
+        }
+        if let Some(n) = self.nvml.as_mut() {
+            for (pci, procs) in n.processes() {
+                if let Some(g) = self
+                    .gpus
+                    .iter()
+                    .find(|g| g.vendor == GpuVendor::Nvidia && g.pci == pci)
+                {
+                    out.insert(g.index, procs);
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let wanted: std::collections::HashSet<String> = self
+                .gpus
+                .iter()
+                .filter(|g| {
+                    g.vendor != GpuVendor::Nvidia && g.driver != "vfio-pci" && !g.pci.is_empty()
+                })
+                .map(|g| g.pci.clone())
+                .collect();
+            for (pci, procs) in self.fdinfo.read(&wanted) {
+                if let Some(g) = self.gpus.iter().find(|g| g.pci == pci) {
+                    out.insert(g.index, procs);
+                }
+            }
+        }
+        out
     }
 
     /// The fans the last [`Self::sample`] found (1.24).

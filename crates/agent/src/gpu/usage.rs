@@ -41,7 +41,9 @@ impl GpuUsage {
 
     /// One sample of each of `gpus` this can measure (by their index).
     pub fn sample(&mut self, gpus: &[&GpuInfo]) -> Vec<GpuMetrics> {
-        if gpus.is_empty() {
+        // Windows samples anyway: the per-process figures come from the
+        // same query (1.25).
+        if gpus.is_empty() && !cfg!(windows) {
             return Vec::new();
         }
         #[cfg(target_os = "linux")]
@@ -66,6 +68,24 @@ impl GpuUsage {
     }
 }
 
+impl GpuUsage {
+    /// Each process's figures on each GPU, by index, from the last sample
+    /// (Windows; 1.25).
+    pub fn processes(&self) -> std::collections::HashMap<u32, crate::gpu::per_task::Procs> {
+        #[cfg(windows)]
+        {
+            self.win
+                .as_ref()
+                .map(|w| w.processes())
+                .unwrap_or_default()
+        }
+        #[cfg(not(windows))]
+        {
+            Default::default()
+        }
+    }
+}
+
 /// `1234 KiB`, `5 MiB`, `100` (bytes) to bytes.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn parse_size(s: &str) -> Option<u64> {
@@ -80,7 +100,7 @@ fn parse_size(s: &str) -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-mod drm {
+pub(crate) mod drm {
     //! DRM fdinfo (`Documentation/gpu/drm-usage-stats.rst`).
 
     use std::{
@@ -92,7 +112,7 @@ mod drm {
 
     /// What all clients of one GPU used, summed.
     #[derive(Debug, Default, Clone, PartialEq)]
-    pub(super) struct Totals {
+    pub(crate) struct Totals {
         /// Busy nanoseconds by engine (`drm-engine-NAME`).
         pub engine_ns: HashMap<String, u64>,
         /// Engine instances (`drm-engine-capacity-NAME`), when above 1.
@@ -149,7 +169,7 @@ mod drm {
 
     /// Busy share of the busiest engine between two samples `wall`
     /// nanoseconds apart, 0 to 100.
-    pub(super) fn utilization(prev: &Totals, now: &Totals, wall: u64) -> Option<f32> {
+    pub(crate) fn utilization(prev: &Totals, now: &Totals, wall: u64) -> Option<f32> {
         if wall == 0 {
             return None;
         }
@@ -226,7 +246,7 @@ mod drm {
     }
 
     /// The PCI address, client id and counters of one DRM file.
-    pub(super) fn parse_fdinfo(text: &str) -> Option<(String, String, Totals)> {
+    pub(crate) fn parse_fdinfo(text: &str) -> Option<(String, String, Totals)> {
         let mut pdev = None;
         let mut client = None;
         let mut t = Totals::default();
@@ -539,8 +559,14 @@ pub mod windows {
         engine: Handle,
         dedicated: Handle,
         shared: Handle,
+        /// `GPU Process Memory`, per process (1.25).
+        proc_dedicated: Option<Handle>,
+        proc_shared: Option<Handle>,
         /// GPU index to (LUID, uses dedicated memory).
         luids: HashMap<u32, (String, bool)>,
+        /// The last sample's per-process values: engines, dedicated and
+        /// shared memory.
+        last: (Vec<(String, f64)>, Vec<(String, f64)>, Vec<(String, f64)>),
     }
 
     // The query handle is used from one thread at a time.
@@ -594,13 +620,18 @@ pub mod windows {
                     PdhCloseQuery(query);
                     return None;
                 };
+                let proc_dedicated = add(r"\GPU Process Memory(*)\Dedicated Usage");
+                let proc_shared = add(r"\GPU Process Memory(*)\Shared Usage");
                 PdhCollectQueryData(query);
                 Some(Self {
                     query,
                     engine,
                     dedicated,
                     shared,
+                    proc_dedicated,
+                    proc_shared,
                     luids,
+                    last: Default::default(),
                 })
             }
         }
@@ -655,7 +686,15 @@ pub mod windows {
             if unsafe { PdhCollectQueryData(self.query) } != 0 {
                 return Vec::new();
             }
-            let engines = engine_use(&self.values(self.engine));
+            let engine_values = self.values(self.engine);
+            let engines = engine_use(&engine_values);
+            self.last = (
+                engine_values,
+                self.proc_dedicated
+                    .map(|c| self.values(c))
+                    .unwrap_or_default(),
+                self.proc_shared.map(|c| self.values(c)).unwrap_or_default(),
+            );
             let dedicated = self.values(self.dedicated);
             let shared = self.values(self.shared);
             let mem = |list: &[(String, f64)], luid: &str| -> u64 {
@@ -680,6 +719,31 @@ pub mod windows {
                         power_w: None,
                     })
                 })
+                .collect()
+        }
+    }
+
+    impl WinGpu {
+        /// Each process's figures on each GPU, by index, from the last
+        /// sample (1.25).
+        pub fn processes(&self) -> HashMap<u32, crate::gpu::per_task::Procs> {
+            let (engines, dedicated, shared) = &self.last;
+            let luids: Vec<String> = self.luids.values().map(|(l, _)| l.clone()).collect();
+            let mut by_luid = crate::gpu::per_task::pdh_procs(
+                engines,
+                |luid| {
+                    let discrete = self.luids.values().any(|(l, d)| l == luid && *d);
+                    if discrete {
+                        dedicated.as_slice()
+                    } else {
+                        shared.as_slice()
+                    }
+                },
+                &luids,
+            );
+            self.luids
+                .iter()
+                .filter_map(|(i, (l, _))| Some((*i, by_luid.remove(l)?)))
                 .collect()
         }
     }

@@ -20,6 +20,7 @@ pub mod hwmon;
 pub mod mig;
 pub mod mps;
 pub mod nvml;
+pub mod per_task;
 pub mod usage;
 pub mod vfio;
 

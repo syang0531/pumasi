@@ -25,6 +25,9 @@ pub struct WebGpuTask {
     pub gpu: Arc<WebGpu>,
     /// Adapter indices, in the order the module numbers them (`select`).
     pub adapters: Vec<u32>,
+    /// Where its worker processes go, for what it does on the GPUs
+    /// (1.25).
+    pub pids: crate::gpu::per_task::GpuPids,
 }
 
 impl WebGpuTask {
@@ -33,6 +36,7 @@ impl WebGpuTask {
         Self {
             gpu,
             adapters: vec![adapter],
+            pids: Default::default(),
         }
     }
 
@@ -210,6 +214,9 @@ impl GpuState {
                 Ok(c) => c,
                 Err(e) => return Err(Stop::Fail(self.die(d, format!("{e:#}")))),
             };
+            if let Some(pid) = client.pid() {
+                task.pids.add(pid);
+            }
             let open = Req::Open {
                 key,
                 limit_bytes,

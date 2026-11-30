@@ -1009,6 +1009,11 @@ impl Client {
         }
     }
 
+    /// The worker's process, when it runs in one.
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(|c| c.id())
+    }
+
     /// Sends one request and waits for its answer until `deadline` or
     /// `cancel`, killing the worker when either comes first.
     pub fn call(

@@ -408,7 +408,7 @@ async fn render_detail(ctx: &Ctx, id: &str, range: &str) -> anyhow::Result<Respo
             (charts_block(l, mv.as_ref(), None, &[], since, "page"))
         }
         div class="cols" {
-            (perf(l, &n))
+            (perf(l, &n, ctx.me.is_admin()))
             (labels(ctx, &n))
         }
         @if let Some(sc) = &score { (score_block(l, sc)) }
@@ -972,7 +972,7 @@ fn charts(l: Lang, mv: &NodeMetricsView, since: u64) -> Markup {
     }
 }
 
-fn perf(l: Lang, n: &NodeView) -> Markup {
+fn perf(l: Lang, n: &NodeView, admin: bool) -> Markup {
     html! {
         section {
             h2 { (l.t("Benchmark", "벤치마크")) }
@@ -1011,6 +1011,16 @@ fn perf(l: Lang, n: &NodeView) -> Markup {
                             (g.billed_gflops) " GFLOPS"
                             @if let Some(t) = &g.busy { " · " span class="badge info" { (l.t("busy", "사용 중")) } " " a href={"/jobs/" (t.job)} { code { (t.job) } } }
                             @if let Some(note) = &g.note { br; span class="dim" { (note) } }
+                            // A GPU cordoned after hardware errors (1.25).
+                            @if admin {
+                                @let cordoned = g.note.as_deref().is_some_and(|n| n.starts_with("cordoned"));
+                                " "
+                                @if cordoned {
+                                    button class="link" hx-post={"/nodes/" (n.id) "/gpu-uncordon"} hx-vals=(serde_json::json!({"value": g.info.index.to_string()}).to_string()) hx-target="#flash" { (l.t("Clear GPU", "GPU 차단 해제")) }
+                                } @else {
+                                    button class="link danger" hx-post={"/nodes/" (n.id) "/gpu-cordon"} hx-vals=(serde_json::json!({"value": g.info.index.to_string()}).to_string()) hx-target="#flash" hx-confirm=(l.t("No new runs go to this GPU until it is cleared. Cordon it?", "해제할 때까지 이 GPU에 새 실행이 가지 않습니다. 차단할까요?")) { (l.t("Cordon GPU", "GPU 차단")) }
+                                }
+                            }
                         }
                     }
                 }
@@ -1187,6 +1197,30 @@ async fn do_action(ctx: &Ctx, node: &str, action: &str, f: EditForm) -> anyhow::
                 .into()
             } else {
                 l.t("Uncordoned.", "차단을 풀었습니다.").into()
+            })
+        }
+        "gpu-cordon" | "gpu-uncordon" => {
+            let gpu: u32 = f
+                .value
+                .as_deref()
+                .unwrap_or_default()
+                .trim()
+                .parse()
+                .map_err(|_| anyhow::anyhow!("a GPU index is needed"))?;
+            let cordon = action == "gpu-cordon";
+            ctx.call(AdminOp::GpuCordon {
+                node: node.into(),
+                gpu,
+                cordon,
+            })
+            .await?;
+            Ok(if cordon {
+                format!(
+                    "{} {gpu}",
+                    l.t("No new runs go to GPU", "새 실행을 받지 않는 GPU:")
+                )
+            } else {
+                format!("{} {gpu}", l.t("Cleared GPU", "차단을 푼 GPU:"))
             })
         }
         "wake" => match ctx.call(AdminOp::WakeNode { node: node.into() }).await? {

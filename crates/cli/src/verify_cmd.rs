@@ -5,7 +5,7 @@ use std::path::Path;
 use anyhow::{Result, bail};
 use clap::Subcommand;
 use pumasi_proto::{
-    job::{JobId, parse_duration_ms},
+    job::{Executor, JobId, parse_duration_ms},
     monitor::human_duration,
     msg::{AdminOp, AdminResponse},
     verify::{ProviderScore, VerifyPolicyPatch, VerifyView},
@@ -45,6 +45,22 @@ pub enum HoneypotCmd {
         job: String,
         #[arg(long)]
         task: Option<u32>,
+        #[command(flatten)]
+        admin: AdminArgs,
+    },
+    /// Send a built-in honeypot to one node now, whatever its trust level
+    /// (your own machines too): `--gpu` makes it a GPU one, WGSL over
+    /// WebGPU for wasm (any GPU) or a CUDA image for docker (NVIDIA). The
+    /// result shows in `pumasi honeypot list` when it ends.
+    Send {
+        /// The node: its name or an id prefix.
+        node: String,
+        /// A GPU honeypot.
+        #[arg(long)]
+        gpu: bool,
+        /// How it runs.
+        #[arg(long, value_enum, default_value = "wasm")]
+        executor: HoneypotExec,
         #[command(flatten)]
         admin: AdminArgs,
     },
@@ -118,8 +134,52 @@ fn secs(s: &str) -> Result<u64> {
     Ok(parse_duration_ms(s)? / 1000)
 }
 
+/// What a honeypot sent by hand runs as.
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum HoneypotExec {
+    Wasm,
+    Docker,
+    Microvm,
+}
+
 pub async fn honeypot(home: &Path, cmd: HoneypotCmd) -> Result<i32> {
     match cmd {
+        HoneypotCmd::Send {
+            node,
+            gpu,
+            executor,
+            admin,
+        } => {
+            let executor = match executor {
+                HoneypotExec::Wasm => Executor::Wasm,
+                HoneypotExec::Docker => Executor::Docker,
+                HoneypotExec::Microvm => Executor::Microvm,
+            };
+            let before = call(home, &admin, AdminOp::Verify).await?;
+            let v = call(
+                home,
+                &admin,
+                AdminOp::HoneypotSend {
+                    node: node.clone(),
+                    executor,
+                    gpu,
+                },
+            )
+            .await?;
+            let sent = v
+                .runs
+                .iter()
+                .find(|r| !before.runs.iter().any(|b| b.job == r.job));
+            match sent {
+                Some(r) => err!(
+                    "{} {executor} honeypot sent to {} (job {}); `pumasi honeypot list` shows how it went",
+                    if gpu { "a GPU" } else { "a" },
+                    r.node_name,
+                    r.job
+                ),
+                None => err!("honeypot sent to {node}"),
+            }
+        }
         HoneypotCmd::List { output, admin } => {
             let v = call(home, &admin, AdminOp::Verify).await?;
             match output {
@@ -285,7 +345,7 @@ fn print_honeypots(v: &VerifyView) {
     if !v.runs.is_empty() {
         out!();
         out!(
-            "{:<17} {:<16} {:<10} {:<8} RESULT",
+            "{:<17} {:<16} {:<12} {:<8} RESULT",
             "SENT",
             "NODE",
             "HONEYPOT",
@@ -293,11 +353,14 @@ fn print_honeypots(v: &VerifyView) {
         );
         for r in &v.runs {
             out!(
-                "{:<17} {:<16} {:<10} {:<8} {}",
+                "{:<17} {:<16} {:<12} {:<8} {}",
                 local_time(r.sent_unix, true),
                 crate::truncate(&r.node_name, 16),
-                r.honeypot
-                    .map_or("built-in".to_string(), |h| format!("#{h}")),
+                match r.honeypot {
+                    Some(h) => format!("#{h}"),
+                    None if v.gpu_runs.contains(&r.job) => "built-in GPU".to_string(),
+                    None => "built-in".to_string(),
+                },
                 r.executor.to_string(),
                 r.result
                     .as_ref()

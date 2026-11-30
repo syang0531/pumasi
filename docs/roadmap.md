@@ -65,8 +65,8 @@ machines.
 | 37 | 1.21 | Cluster management: retries, reruns, suspended jobs, periodic checkpoints, what tasks really use | done |
 | 38 | 1.22 | Monitoring: energy per task, electricity against earnings, pausing when hot, more alert channels | done |
 | 39 | 1.23 | Dashboard: what is still CLI-only, and alerts pushed to the phone | done |
-| 40 | 1.24 | MicroVMs and old Intel Macs: warm guests with networks, snapshots, memory given back, fans | planned |
-| 41 | 1.25 | GPUs: built-in GPU honeypots, what each task uses, GPU health | planned |
+| 40 | 1.24 | MicroVMs and old Intel Macs: warm guests with networks, snapshots, memory given back, fans | done |
+| 41 | 1.25 | GPUs: built-in GPU honeypots, what each task uses, GPU health | done |
 | 42 | 1.26 | File store: datasets as folders on your machine, retention, sharing between accounts | planned |
 | 43 | 1.27 | Windows and Docker networks: allow lists for Docker, an agent without administrator, service logs | planned |
 | 44 | 1.28 | Operations and supply chain: leadership transfer, signed releases, upgrades across protocols | planned |
@@ -1116,6 +1116,38 @@ honeypot on a software rasterizer, parses recorded NVML, fdinfo and
 Windows counters per process, and cordons a GPU on a stand-in's Xid
 errors. By hand: the RTX 3080's per-task memory in the job view; the
 iMac's AMD GPU passes a GPU honeypot.
+
+Done in 1.25.0 ([release notes](releases/v1.25.0.md),
+[details](architecture.md#phase-41-gpus-125)).
+What differs from the plan: GPU honeypots follow GPU tasks only where
+there is one for the executor: WebGPU tasks (any GPU) and Docker tasks
+on a node with an NVIDIA GPU Docker reaches; AMD under Docker and GPUs
+passed to microVMs get the CPU honeypot as before. An account's own
+honeypots still go first. Owner machines never get honeypots, so
+`pumasi honeypot send NODE --gpu` (and the API and the dashboard's
+checks page) sends one to any node by hand, which is how the iMac is
+checked. The CUDA honeypot loads the driver's `libcuda` from Python's
+ctypes in `python:3.12-slim` pinned by digest, with a PTX kernel the
+driver compiles (sm_50 and up), so it needs no CUDA image; CI has no
+NVIDIA GPU, so the PTX is checked by an interpreter in the tests and the
+script against a stand-in `libcuda`. GPU use is read every metrics
+sample (5 s), so a run's last seconds and runs shorter than a sample can
+be missed; a Docker run's processes are its cgroup's, so Docker Desktop
+and the WSL distro (whose containers Windows cannot see) and macOS get
+the whole GPU's figures for a run that held it alone and nothing for a
+shared one, and GPUs passed to microVMs are not measured. NVML gives no
+per-process memory on Windows (WDDM), where the performance counters
+answer instead. GPU health is NVIDIA only (NVML); Xid events need Linux
+(NVML has no event sets on Windows), while ECC, throttling and PCIe
+replays are polled wherever NVML runs. Corrected ECC errors and replays
+are reported per hundred, a throttle reason once per ten minutes unless
+another joins, and hardware errors are the Xids NVIDIA lists as such (48,
+61 to 64, 74, 79, 92, 94, 95, 119 to 121, 140), uncorrected ECC errors and
+a GPU lost. Health events need a 1.25 agent and control plane (minor 14);
+cordons are kept in the store and reach the replicas, error counts are
+kept in memory. WebGPU gains `timestamp-query` (with a timed dispatch),
+`float32-filterable` and BC, ETC2 and ASTC compressed textures;
+`wasi:webgpu` is not in Wasmtime 50, so components still have no GPU.
 
 ## 42. File store: datasets as folders on your machine, retention, sharing between accounts (1.26)
 

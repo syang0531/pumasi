@@ -606,6 +606,27 @@
         }
       }
     },
+    "/api/v1/gpus/health": {
+      "get": {
+        "summary": "Cordoned GPUs and the latest GPU events (1.25)",
+        "description": "`cordons`: each cordoned GPU (`node`, `node_name`, `gpu`, `gpu_name`, `reason`, `by` (`auto` for one cordoned after 3 hardware errors in a day, else who did it), `since_unix`). `events`: the latest 200 events nodes reported about their NVIDIA GPUs, newest first (`node`, `node_name`, `event`: `gpu`, `kind` (`{\"Xid\": 79}`, `{\"Ecc\": {\"uncorrected\": 1, \"corrected\": 0}}`, `{\"Throttle\": bits}`, `{\"PcieReplays\": n}`, `\"Lost\"`) and `unix`). Viewers and submitters may read it.",
+        "tags": [
+          "monitoring"
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/jobs": {
       "post": {
         "summary": "Submit a job",
@@ -2391,6 +2412,117 @@
           },
           "429": {
             "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/nodes/{node}/gpus/{gpu}/{action}": {
+      "post": {
+        "summary": "Cordon a node's GPU or clear it (1.25, admin)",
+        "description": "`cordon`: no new runs go to the GPU (runs on it go on). `uncordon`: clears it and forgets its errors. Answers like `GET /api/v1/gpus/health`.",
+        "tags": [
+          "nodes"
+        ],
+        "parameters": [
+          {
+            "name": "node",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Node name or id"
+          },
+          {
+            "name": "gpu",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "description": "The GPU's index on the node"
+          },
+          {
+            "name": "action",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "cordon",
+                "uncordon"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/nodes/{node}/honeypot": {
+      "post": {
+        "summary": "Send a built-in honeypot to a node now (1.25, admin)",
+        "description": "Whatever the node's trust level (owner machines too). With `gpu`, a GPU one: WGSL over WebGPU for `wasm` (any GPU), a CUDA image for `docker` (NVIDIA). Refused while the node has a honeypot in flight. Answers like the result checks view (`runs`, `gpu_runs`, ...); the run's result shows in `runs` when it ends.",
+        "tags": [
+          "nodes"
+        ],
+        "parameters": [
+          {
+            "name": "node",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Node name or id"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "executor": {
+                    "type": "string",
+                    "enum": [
+                      "wasm",
+                      "docker",
+                      "microvm"
+                    ],
+                    "default": "wasm"
+                  },
+                  "gpu": {
+                    "type": "boolean",
+                    "default": false
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
           }
         }
       }

@@ -48,6 +48,7 @@ pub fn routes(uploads: axum::extract::DefaultBodyLimit) -> Router<St> {
         .route("/checks", get(checks::page))
         .route("/checks/policy", post(checks::save_policy))
         .route("/checks/honeypots", post(checks::add))
+        .route("/checks/send", post(checks::send))
         .route("/checks/honeypots/{id}/remove", post(checks::remove))
         .route("/checks/held/{account}/release", post(checks::release))
         .route("/jobs", get(jobs::list).post(jobs::submit).layer(uploads))

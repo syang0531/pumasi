@@ -4606,6 +4606,141 @@ A 1.23 CLI or dashboard reads a 1.24 `MetricsPush` without its fans.
 Snapshots, warm network guests, the balloon and pings are agent-side
 only and work with any control plane.
 
+## Phase 41: GPUs (1.25)
+
+Release 1.25 follows GPU tasks with GPU honeypots, measures what each run
+did on its GPUs, watches NVIDIA GPUs' health and cordons a failing one,
+and opens more WebGPU features. The shared types are in
+`pumasi_proto::gpuwatch` (use per run, health events, views) and
+`pumasi_proto::verify` (the GPU honeypots); the agent's code is in
+`gpu::per_task` and `gpu::health`, the control plane's in `verify` and
+`gpuhealth`. The agent protocol stays 14 and its minor goes to 14
+(`GPU_HEALTH_MINOR`); the stored layout (7) is unchanged.
+
+### GPU honeypots
+
+`maybe_honeypot` sends an account's own honeypots first, as before. For
+a task that asked for a GPU it otherwise picks a `BuiltinGpu`: `WebGpu`
+for a wasm task, `Cuda` for a Docker task on a node with an NVIDIA GPU
+Docker reaches (`cuda_honeypot_fits`, and the task did not ask for
+another vendor), else the CPU honeypot. Both come from one seeded
+computation, `GpuHoneypot::new(seed)`: per thread a start value from the
+seed and the thread's index, `rounds` (64 to 255) of 32-bit multiplies,
+adds, xors and rotations with seeded constants, and the threads (4,096
+to 16,384) folded into one 64-bit value the job prints in hex.
+`builtin_webgpu` is a WAT module that asks for an adapter, compiles the
+WGSL from `gpu_honeypot_wgsl`, dispatches it on one storage buffer, reads
+it back, folds it and prints it (exit 2 without a GPU, 3 when a GPU call
+fails, the host's error on stderr). `builtin_cuda` is a `python3 -c`
+script for `CUDA_HONEYPOT_IMAGE` (`python:3.12-slim` pinned by digest)
+that loads `libcuda.so.1` with ctypes (the NVIDIA Container Toolkit
+mounts it), JIT-compiles the PTX from `gpu_honeypot_ptx` (`sm_50`, plain
+integer instructions), launches it and folds the result the same way.
+The answer is `output_digest` of exit 0 and that stdout, so a run that
+skips or fakes the GPU work, or an agent that alters results, fails it
+like any honeypot. The tests run the PTX through a small interpreter and
+the script against a stand-in `libcuda`, and the WebGPU module on
+lavapipe (`executor::tests`, and the e2e gate in `cluster/tests/verify.rs`
+with a cheating agent). The jobs sent as GPU honeypots are kept in the
+meta record `honeypot_gpu` (`VerifyView::gpu_runs`). `HoneypotSend`
+(`pumasi honeypot send`, `POST /api/v1/nodes/{node}/honeypot`, the
+checks page) sends one to a node now, whatever its trust level, once
+the node has none in flight. The WebGPU module is marked not
+deterministic, since the cluster refuses deterministic GPU wasm jobs; it
+uses integers only.
+
+### GPU use per run
+
+`GpuMeter` (the agent, like 1.22's energy `Meter`) holds each running
+run's GPUs (`HeldGpu`: index, name, memory), its share (MPS's
+`PUMASI_GPU_FRACTION`) and its `GpuPids`: the container's cgroup, which
+the Docker usage sampler sets once it finds it (`cgroup.procs` is read
+at each sample), and a WebGPU run's worker process, which `GpuState`
+adds when it starts one. Every metrics sample (5 s) the metrics thread
+asks `Sampler::gpu_processes` for each process's figures on each GPU
+while any run holds one: NVML's running compute and graphics processes
+(`nvmlProcessInfo_v2_t`, from the `_v3`, `_v2` or first calls) and
+per-process utilization samples since the last call (Linux; NVIDIA),
+DRM fdinfo (Linux; AMD, Intel and the rest: each client's engine time
+against the last read, the busiest engine, and resident memory, by the
+process holding the file; a client first seen counts all its time), and
+the `GPU Engine` and `GPU Process Memory` counters of the same PDH query
+as the metrics (Windows; every vendor; instances
+`pid_N_luid_..._eng_M_engtype_X`). `GpuMeter::sample` adds, per run and
+GPU, the busy part of the interval (since the run started) and the peak
+of its processes' memory; and, side by side, the whole GPU's busy part
+and memory above what the GPU used when the run started. `finish`
+answers the processes' figures if they ever showed the run's processes,
+else the whole GPU's if no other run held it (`GpuMeasure::Device`),
+else nothing. The parsers are pure and tested on recorded NVML bytes,
+fdinfo files and counter instances.
+
+The `RunGpu` goes in the report's tail (`ReportTail::gpu`, last,
+trailing), the control plane keeps it with the attempt
+(`TaskRunsRecord::gpu`, last, trailing) and `JobRunsView::gpu` carries
+it; `over_share` points out a run on part of a GPU whose peak memory was
+over its share of the GPU's memory, or whose GPU time was more than its
+share plus ten points over a run of ten seconds or more. The CLI's `job`
+and the dashboard's job page show it.
+
+### GPU health
+
+`gpu::health::Watcher` (a thread, NVIDIA GPUs the cluster may use)
+loads NVML on its own, registers for `nvmlEventTypeXidCriticalError`
+where event sets exist (Linux) and waits on them a second at a time, and
+every 5 s reads volatile ECC counts (corrected and uncorrected, where the
+GPU has ECC), the clock event (throttle) reasons and the PCIe replay
+counter. `Tracker::observe` turns readings into `GpuEventKind`s: what the
+counters held when the agent started is not news; an uncorrected error
+is reported at once, corrected errors and replays per hundred; a throttle
+reason among `NOTABLE_THROTTLE` (hardware slowdown, thermal, power brake,
+software thermal) once per ten minutes unless another joins, and its end
+when its start was reported; a GPU that stops answering is `Lost`.
+Events wait in `GpuEvents` (256 at most) and go with the metrics as
+`FromAgent::GpuHealth` to a control plane of minor 14; the test hook
+`Agent::gpu_events` pushes into the same queue.
+
+`State::on_gpu_health` (module `gpuhealth`) takes events for the node's
+known GPUs, stamps them with the control plane's clock, logs each as an
+event (`gpu.xid`, `gpu.ecc`, `gpu.throttle`, `gpu.throttle_ended`,
+`gpu.pcie`, `gpu.lost`; critical for hardware errors) and keeps the last
+200. Hardware errors (`xid_is_hardware`, uncorrected ECC, lost) count
+per GPU over `CORDON_WINDOW_SECS` (a day); at `CORDON_AFTER` (3) the GPU
+is cordoned by `auto` (`gpu.cordoned`). Cordons are kept in the meta
+record `gpu_cordons`, so they survive a restart and reach the replicas;
+`GpuCordon` (`pumasi gpu cordon|uncordon`, the node's page, `POST
+/api/v1/nodes/{node}/gpus/{gpu}/{action}`) sets or clears one, clearing
+also forgets the errors. `pick_gpus` treats a cordoned GPU as taken
+whole, so runs go to the node's other GPUs or other nodes; runs already
+on it go on. The GPU's note in the status starts with the cordon, the
+`gpu` alert (always on, in `ALERT_RULES`, so it can be silenced) names
+the node's cordoned GPUs, and Prometheus has
+`pumasi_node_gpus_cordoned`. A node that leaves takes its cordons with
+it.
+
+### WebGPU
+
+The worker opens devices with `timestamp-query`, `float32-filterable`
+and the BC, ETC2 and ASTC texture compression features where the adapter
+has them (`WebGpuFeature`, seven now; a job asks with `features` under
+`[gpu]` in `job.toml`).
+`dispatch_timed` runs a dispatch between two timestamps and answers the
+GPU time in nanoseconds (−1 and "this GPU has no timestamp-query"
+without the feature); compressed textures are written and read in whole
+blocks. A 1.25 agent sends a control plane before minor 14 only the
+features it knows (`before_1_25`), signed again.
+
+### Compatibility
+
+A 1.24 control plane gets no health events (the agent checks the minor),
+ignores the report tail's GPU use and the new features; a 1.24 agent
+sends neither, so its runs show no GPU use and its GPUs are never
+cordoned automatically (an admin can still cordon them). Records with GPU
+use read on a 1.24 replica without it. Built-in GPU honeypots and
+`HoneypotSend` need only the control plane; the WebGPU honeypot runs on
+any agent with WebGPU, the CUDA one on any agent with the NVIDIA
+Container Toolkit.
+
 ## Not yet
 
 - Remote API: ACME has no DNS-01 (no wildcard certificates) and no
@@ -4684,8 +4819,9 @@ only and work with any control plane.
   belong to the hub.
 - Result checks: honeypots catch a provider that is often wrong, not one
   that cheats on a few tasks; they follow a real task, which a watchful
-  provider could notice; built-in ones use no GPU and one image for
-  Docker and microVMs, and account honeypots cannot use the file store.
+  provider could notice; built-in GPU ones exist for WebGPU and Docker on
+  NVIDIA only, built-in Docker and microVM ones use one image, and account
+  honeypots cannot use the file store.
   The disk challenge proves the work, not where the data was (an agent
   modified to keep it in memory passes), and needs direct I/O; the
   score's counters can lose 5 minutes in a failover.

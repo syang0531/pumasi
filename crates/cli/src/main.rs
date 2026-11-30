@@ -3722,6 +3722,28 @@ pub(crate) fn print_runs(v: &JobView, r: &pumasi_proto::attempt::JobRunsView) {
     if !r.total_energy.is_empty() {
         println!("  energy: {}", r.total_energy.describe());
     }
+    // What the runs did on their GPUs (1.25).
+    let peak = r
+        .gpu
+        .iter()
+        .filter_map(|(_, _, g)| g.peak_memory_bytes())
+        .max();
+    match (r.total_gpu_ms(), peak) {
+        (None, None) => {}
+        (ms, peak) => {
+            let mut parts = Vec::new();
+            if let Some(ms) = ms {
+                parts.push(format!("{} GPU time", pumasi_proto::attempt::format_cpu(ms)));
+            }
+            if let Some(b) = peak {
+                parts.push(format!(
+                    "up to {} GPU memory in a run",
+                    pumasi_proto::store::format_size(b)
+                ));
+            }
+            println!("  gpu: {}", parts.join(", "));
+        }
+    }
     let line = |task: u32, a: &AttemptView| {
         let node = a
             .node_name
@@ -3740,6 +3762,10 @@ pub(crate) fn print_runs(v: &JobView, r: &pumasi_proto::attempt::JobRunsView) {
         if let Some(e) = r.energy_of(task, a.attempt).filter(|e| !e.is_empty()) {
             l.push_str("  ");
             l.push_str(&e.describe());
+        }
+        if let Some(g) = r.gpu_of(task, a.attempt).filter(|g| !g.is_empty()) {
+            l.push_str("  ");
+            l.push_str(&g.describe());
         }
         // Why, where the end alone does not say it (an error, a trap, a
         // lost node).
@@ -3765,7 +3791,11 @@ pub(crate) fn print_runs(v: &JobView, r: &pumasi_proto::attempt::JobRunsView) {
         let measured = t
             .attempts
             .iter()
-            .any(|a| a.usage.is_some() || r.energy_of(t.index, a.attempt).is_some());
+            .any(|a| {
+                a.usage.is_some()
+                    || r.energy_of(t.index, a.attempt).is_some()
+                    || r.gpu_of(t.index, a.attempt).is_some()
+            });
         if several || (few && measured) {
             println!("  [{}] attempts:", t.index);
             for a in &t.attempts {
@@ -3784,6 +3814,14 @@ pub(crate) fn print_runs(v: &JobView, r: &pumasi_proto::attempt::JobRunsView) {
             hints += 1;
             for h in &t.overasked {
                 println!("  hint [{}]: {h}", t.index);
+            }
+        }
+        // A run on part of a GPU that used more than its part (1.25).
+        if let Some(a) = t.attempts.last()
+            && let Some(g) = r.gpu_of(t.index, a.attempt)
+        {
+            for o in pumasi_proto::gpuwatch::over_share(g, a.wall_ms) {
+                println!("  note [{}]: {o}", t.index);
             }
         }
     }

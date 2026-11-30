@@ -114,6 +114,10 @@ const MAX_LEARNED: usize = 4096;
 /// Ports never forwarded (outgoing mail would be spam from the provider's
 /// address).
 const BLOCKED_PORTS: &[u16] = &[25];
+/// The port a ping is checked against in a [`Policy`] (1.24): none.
+pub const PING_PORT: u16 = 0;
+/// Pings waiting for their answer at once.
+const MAX_PINGS: usize = 16;
 
 pub use pumasi_proto::vmnet::{public_ip, public_v4, public_v6};
 
@@ -157,18 +161,51 @@ pub fn default_policy() -> Policy {
 /// The policy and a job's allow list together.
 struct Guard {
     base: Policy,
-    spec: NetSpec,
+    /// The job's allow list and cap; `None` while the gateway is closed
+    /// (a warm guest waiting for its task, 1.24), when nothing gets out.
+    spec: std::sync::RwLock<Option<NetSpec>>,
     /// Addresses DNS answered for names the list allows, and the ports
     /// they open (`None`: every port).
     learned: Mutex<HashMap<IpAddr, Option<Vec<Port>>>>,
+    /// Counts and paces what crosses, from when the gateway opened.
+    meter: std::sync::RwLock<Arc<Meter>>,
 }
 
 impl Guard {
+    fn new(base: Policy, spec: Option<NetSpec>) -> Self {
+        let meter = Arc::new(spec.as_ref().map(Meter::new).unwrap_or_default());
+        Self {
+            base,
+            spec: std::sync::RwLock::new(spec),
+            learned: Default::default(),
+            meter: std::sync::RwLock::new(meter),
+        }
+    }
+
+    fn meter(&self) -> Arc<Meter> {
+        self.meter.read().unwrap().clone()
+    }
+
+    fn spec(&self) -> Option<NetSpec> {
+        self.spec.read().unwrap().clone()
+    }
+
+    /// Lets the guest out under `spec`, counting from now.
+    fn open(&self, spec: NetSpec) {
+        *self.meter.write().unwrap() = Arc::new(Meter::new(&spec));
+        self.learned.lock().unwrap().clear();
+        *self.spec.write().unwrap() = Some(spec);
+    }
+
     fn allows(&self, ip: IpAddr, port: u16) -> bool {
+        let spec = self.spec.read().unwrap();
+        let Some(spec) = spec.as_ref() else {
+            return false;
+        };
         if !(self.base)(ip, port) {
             return false;
         }
-        if self.spec.allow.is_empty() || self.spec.allows_addr(ip, port) {
+        if spec.allow.is_empty() || spec.allows_addr(ip, port) {
             return true;
         }
         match self.learned.lock().unwrap().get(&ip) {
@@ -178,12 +215,30 @@ impl Guard {
         }
     }
 
+    /// Whether the guest may ping `ip` (1.24): the addresses it may open
+    /// connections to, on any port, by the same rules.
+    fn allows_ping(&self, ip: IpAddr) -> bool {
+        let spec = self.spec.read().unwrap();
+        let Some(spec) = spec.as_ref() else {
+            return false;
+        };
+        if !(self.base)(ip, PING_PORT) {
+            return false;
+        }
+        spec.allow.is_empty()
+            || spec.allow.iter().any(|r| r.host.matches_ip(ip))
+            || self.learned.lock().unwrap().contains_key(&ip)
+    }
+
     /// Opens what DNS answered for `name`, as far as the list allows it.
     fn learn(&self, name: &str, ips: &[IpAddr]) {
-        if self.spec.allow.is_empty() {
+        let Some(spec) = self.spec() else {
+            return;
+        };
+        if spec.allow.is_empty() {
             return;
         }
-        let Some(ports) = self.spec.ports_for_name(name) else {
+        let Some(ports) = spec.ports_for_name(name) else {
             return;
         };
         let mut learned = self.learned.lock().unwrap();
@@ -328,6 +383,8 @@ pub struct Options {
     pub spec: NetSpec,
     /// Give the guest IPv6 (the host has it).
     pub ipv6: bool,
+    /// Start closed: nothing gets out until [`Gateway::open`] (1.24).
+    pub closed: bool,
 }
 
 /// A running gateway for one VM. Dropping it ends every connection.
@@ -337,7 +394,7 @@ pub struct Gateway {
     pub addr: SocketAddr,
     /// The guest gets IPv6.
     pub ipv6: bool,
-    meter: Arc<Meter>,
+    guard: Arc<Guard>,
     task: JoinHandle<()>,
 }
 
@@ -354,7 +411,44 @@ impl Gateway {
         let ipv6 = tokio::task::spawn_blocking(host_has_ipv6)
             .await
             .unwrap_or(false);
-        Self::start_with(default_policy(), Options { spec, ipv6 }).await
+        Self::start_with(
+            default_policy(),
+            Options {
+                spec,
+                ipv6,
+                closed: false,
+            },
+        )
+        .await
+    }
+
+    /// A gateway for a warm guest (1.24): the card is there from boot but
+    /// nothing crosses until the task that takes the guest opens it with
+    /// its own allow list and cap ([`Self::open`]).
+    pub async fn start_closed() -> Result<Self> {
+        let ipv6 = tokio::task::spawn_blocking(host_has_ipv6)
+            .await
+            .unwrap_or(false);
+        Self::start_with(
+            default_policy(),
+            Options {
+                spec: NetSpec::default(),
+                ipv6,
+                closed: true,
+            },
+        )
+        .await
+    }
+
+    /// Lets the guest out under the task's allow list and cap; what it
+    /// carries is counted from here.
+    pub fn open(&self, spec: NetSpec) {
+        self.guard.open(spec);
+    }
+
+    /// Whether anything may cross yet.
+    pub fn is_open(&self) -> bool {
+        self.guard.spec.read().unwrap().is_some()
     }
 
     pub async fn start_with(policy: Policy, opts: Options) -> Result<Self> {
@@ -362,14 +456,9 @@ impl Gateway {
             .await
             .context("listen for the VM's network card")?;
         let addr = listener.local_addr()?;
-        let meter = Arc::new(Meter::new(&opts.spec));
-        let guard = Arc::new(Guard {
-            base: policy,
-            spec: opts.spec,
-            learned: Default::default(),
-        });
+        let guard = Arc::new(Guard::new(policy, (!opts.closed).then_some(opts.spec)));
         let ipv6 = opts.ipv6;
-        let m = meter.clone();
+        let g = guard.clone();
         let task = tokio::spawn(async move {
             let stream = match tokio::time::timeout(ATTACH_TIMEOUT, listener.accept()).await {
                 Ok(Ok((s, peer))) if peer.ip().is_loopback() => s,
@@ -381,21 +470,21 @@ impl Gateway {
             };
             drop(listener);
             let _ = stream.set_nodelay(true);
-            if let Err(e) = serve(stream, guard, m, ipv6).await {
+            if let Err(e) = serve(stream, g, ipv6).await {
                 debug!("VM network ended: {e:#}");
             }
         });
         Ok(Self {
             addr,
             ipv6,
-            meter,
+            guard,
             task,
         })
     }
 
-    /// What the guest's network carried so far.
+    /// What the guest's network carried so far (since it opened).
     pub fn usage(&self) -> NetUsage {
-        self.meter.usage()
+        self.guard.meter().usage()
     }
 
     /// The settings the guest init brings its card up with.
@@ -472,6 +561,109 @@ enum Event {
     Dns(IpEndpoint, Vec<u8>),
     /// A datagram from the host side of a UDP flow.
     Udp(u64, Vec<u8>),
+    /// The answer to a guest's ping (1.24).
+    Pong(Echo, Vec<u8>),
+}
+
+/// An ICMP or ICMPv6 echo request from the guest (1.24).
+#[derive(Debug, Clone, PartialEq)]
+struct Echo {
+    src: IpAddr,
+    dst: IpAddr,
+    ident: u16,
+    seq: u16,
+    data: Vec<u8>,
+}
+
+/// The echo request in a frame from the guest, if it is one.
+fn guest_echo(frame: &[u8]) -> Option<Echo> {
+    let (src, dst, proto, m) = ip_of(frame)?;
+    let request = match proto {
+        IpProtocol::Icmp => 8,
+        IpProtocol::Icmpv6 => 128,
+        _ => return None,
+    };
+    if m.len() < 8 || m[0] != request || m[1] != 0 {
+        return None;
+    }
+    Some(Echo {
+        src,
+        dst,
+        ident: u16::from_be_bytes([m[4], m[5]]),
+        seq: u16::from_be_bytes([m[6], m[7]]),
+        data: m[8..].to_vec(),
+    })
+}
+
+/// An Ethernet frame from the gateway's side to the guest carrying the
+/// ICMP (or ICMPv6) message `m`, whose checksum this fills in.
+fn icmp_frame(
+    guest_mac: EthernetAddress,
+    from: IpAddr,
+    to: IpAddr,
+    mut m: Vec<u8>,
+) -> Option<Vec<u8>> {
+    let (src, dst, ethertype, proto) = match (from, to) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => (
+            IpAddress::Ipv4(a),
+            IpAddress::Ipv4(b),
+            EthernetProtocol::Ipv4,
+            IpProtocol::Icmp,
+        ),
+        (IpAddr::V6(a), IpAddr::V6(b)) => (
+            IpAddress::Ipv6(a),
+            IpAddress::Ipv6(b),
+            EthernetProtocol::Ipv6,
+            IpProtocol::Icmpv6,
+        ),
+        _ => return None,
+    };
+    if m.len() < 4 {
+        return None;
+    }
+    m[2..4].copy_from_slice(&[0, 0]);
+    let sum = match (from, to) {
+        (IpAddr::V6(a), IpAddr::V6(b)) => {
+            let len = (m.len() as u32).to_be_bytes();
+            super::ping::inet_checksum(&[&a.octets(), &b.octets(), &len, &[0, 0, 0, 58], &m])
+        }
+        _ => super::ping::inet_checksum(&[&m]),
+    };
+    m[2..4].copy_from_slice(&sum.to_be_bytes());
+    let ip = IpRepr::new(src, dst, proto, m.len(), 64);
+    let eth = EthernetRepr {
+        src_addr: EthernetAddress(GATEWAY_MAC),
+        dst_addr: guest_mac,
+        ethertype,
+    };
+    let ip_len = ip.header_len() + m.len();
+    if ip_len > MTU {
+        return None;
+    }
+    let mut buf = vec![0u8; eth.buffer_len() + ip_len];
+    eth.emit(&mut EthernetFrame::new_unchecked(&mut buf[..]));
+    let at = eth.buffer_len();
+    ip.emit(&mut buf[at..], &ChecksumCapabilities::default());
+    let at = at + ip.header_len();
+    buf[at..].copy_from_slice(&m);
+    Some(buf)
+}
+
+/// "Administratively prohibited" for a refused ping in `frame`, from the
+/// address it was for: ICMP type 3 code 13 with the request's IP header
+/// and first 8 bytes, or ICMPv6 type 1 code 1 with as much of it as fits.
+fn prohibited(guest_mac: EthernetAddress, e: &Echo, frame: &[u8]) -> Option<Vec<u8>> {
+    let packet = frame.get(EthernetFrame::<&[u8]>::header_len()..)?;
+    let (kind, code, quoted) = match e.dst {
+        IpAddr::V4(_) => {
+            let hl = usize::from(packet.first()? & 0x0f) * 4;
+            (3u8, 13u8, &packet[..(hl + 8).min(packet.len())])
+        }
+        IpAddr::V6(_) => (1, 1, &packet[..packet.len().min(MTU - 48)]),
+    };
+    let mut m = vec![kind, code, 0, 0, 0, 0, 0, 0];
+    m.extend_from_slice(quoted);
+    icmp_frame(guest_mac, e.dst, e.src, m)
 }
 
 /// One guest TCP connection.
@@ -638,7 +830,7 @@ fn is_gateway(ip: IpAddr) -> bool {
     ip == IpAddr::V4(GATEWAY) || ip == IpAddr::V6(GATEWAY6)
 }
 
-async fn serve(stream: TcpStream, guard: Arc<Guard>, meter: Arc<Meter>, ipv6: bool) -> Result<()> {
+async fn serve(stream: TcpStream, guard: Arc<Guard>, ipv6: bool) -> Result<()> {
     let (mut rd, mut wr) = stream.into_split();
     // QEMU's socket netdev: each frame is a 4-byte big-endian length and
     // the frame.
@@ -716,6 +908,7 @@ async fn serve(stream: TcpStream, guard: Arc<Guard>, meter: Arc<Meter>, ipv6: bo
         dns.push(dns_socket(IpAddress::Ipv6(GATEWAY6))?);
     }
     let dns_slots = Arc::new(Semaphore::new(MAX_DNS_IN_FLIGHT));
+    let ping_slots = Arc::new(Semaphore::new(MAX_PINGS));
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<Event>();
     let mut conns: HashMap<u64, Conn> = HashMap::new();
     let mut flows: HashMap<FlowKey, u64> = HashMap::new();
@@ -792,8 +985,18 @@ async fn serve(stream: TcpStream, guard: Arc<Guard>, meter: Arc<Meter>, ipv6: bo
                     };
                     flow.last = std::time::Instant::now();
                     let (guest, dst) = flow.key;
-                    if meter.try_receive(data.len())
+                    if guard.meter().try_receive(data.len())
                         && let Some(f) = udp_frame(mac, dst, guest, &data)
+                    {
+                        let _ = out_tx.try_send(f);
+                    }
+                }
+                Event::Pong(e, data) => {
+                    let Some(mac) = guest_mac else { continue };
+                    let reply = if e.dst.is_ipv6() { 129 } else { 0 };
+                    let m = super::ping::echo_message(reply, e.ident, e.seq, &data);
+                    if guard.meter().try_receive(m.len())
+                        && let Some(f) = icmp_frame(mac, e.dst, e.src, m)
                     {
                         let _ = out_tx.try_send(f);
                     }
@@ -804,6 +1007,39 @@ async fn serve(stream: TcpStream, guard: Arc<Guard>, meter: Arc<Meter>, ipv6: bo
         for f in frames {
             if let Ok(eth) = EthernetFrame::new_checked(&f[..]) {
                 guest_mac.get_or_insert(eth.src_addr());
+            }
+            // Pings to anywhere but the gateway (1.24): sent from the host
+            // when allowed, answered "prohibited" when not. They never
+            // reach smoltcp, which would answer for any address itself.
+            if let Some(e) = guest_echo(&f)
+                && !is_gateway(e.dst)
+            {
+                let len = 8 + e.data.len();
+                if guard.allows_ping(e.dst) {
+                    if let Ok(slot) = ping_slots.clone().try_acquire_owned()
+                        && guard.meter().try_send(len)
+                    {
+                        let ev = ev_tx.clone();
+                        tokio::spawn(async move {
+                            let got = super::ping::echo(
+                                e.dst,
+                                e.seq,
+                                e.data.clone(),
+                                super::ping::ECHO_TIMEOUT,
+                            )
+                            .await;
+                            if let Some(data) = got {
+                                let _ = ev.send(Event::Pong(e, data));
+                            }
+                            drop(slot);
+                        });
+                    }
+                } else if let Some(mac) = guest_mac
+                    && let Some(r) = prohibited(mac, &e, &f)
+                {
+                    let _ = out_tx.try_send(r);
+                }
+                continue;
             }
             // UDP to anywhere but the gateway: out through a host socket
             // when allowed. Refused datagrams go on to smoltcp, which
@@ -842,7 +1078,7 @@ async fn serve(stream: TcpStream, guard: Arc<Guard>, meter: Arc<Meter>, ipv6: bo
                 };
                 if let Some(flow) = id.and_then(|id| udp_flows.get_mut(&id)) {
                     flow.last = std::time::Instant::now();
-                    if meter.try_send(payload.len()) {
+                    if guard.meter().try_send(payload.len()) {
                         let _ = flow.socket.try_send(payload);
                     }
                 }
@@ -881,7 +1117,7 @@ async fn serve(stream: TcpStream, guard: Arc<Guard>, meter: Arc<Meter>, ipv6: bo
                         from_guest,
                         credit.clone(),
                         ev_tx.clone(),
-                        meter.clone(),
+                        guard.meter(),
                     ));
                     flows.insert(key, id);
                     conns.insert(
@@ -1255,12 +1491,14 @@ async fn connect(
 /// addresses of one it has open for the ports the list gives.
 async fn resolve(query: &[u8], guard: &Guard, ipv6: bool) -> Option<Vec<u8>> {
     let q = parse_query(query)?;
+    // Closed: no answers at all.
+    let spec = guard.spec()?;
     let want_v6 = match (q.qtype, q.qclass) {
         (1, 1) => false,
         (28, 1) => true,
         _ => return Some(answer(query, &q, Some(&[]))),
     };
-    if !guard.spec.allows_name(&q.name) {
+    if !spec.allows_name(&q.name) {
         return Some(answer(query, &q, None));
     }
     if want_v6 && !ipv6 {
@@ -1471,6 +1709,8 @@ mod tests {
         sockets: SocketSet<'static>,
         start: std::time::Instant,
         inbuf: Vec<u8>,
+        /// ICMP frames the gateway sent, kept for the ping test.
+        icmp: Vec<Vec<u8>>,
     }
 
     /// How the fake guest's frames reach the gateway.
@@ -1524,6 +1764,7 @@ mod tests {
                 sockets: SocketSet::new(Vec::new()),
                 start,
                 inbuf: Vec::new(),
+                icmp: Vec::new(),
             }
         }
 
@@ -1548,6 +1789,12 @@ mod tests {
                         while let Ok(Ok(n)) =
                             tokio::time::timeout(Duration::from_millis(2), d.recv(&mut tmp)).await
                         {
+                            if matches!(
+                                ip_of(&tmp[..n]),
+                                Some((_, _, IpProtocol::Icmp | IpProtocol::Icmpv6, _))
+                            ) {
+                                self.icmp.push(tmp[..n].to_vec());
+                            }
                             self.dev.rx.push_back(tmp[..n].to_vec());
                         }
                         continue;
@@ -1571,9 +1818,45 @@ mod tests {
                     }
                     let f = self.inbuf[4..4 + len].to_vec();
                     self.inbuf.drain(..4 + len);
+                    self.keep_icmp(&f);
                     self.dev.rx.push_back(f);
                 }
             }
+        }
+
+        fn keep_icmp(&mut self, f: &[u8]) {
+            if matches!(
+                ip_of(f),
+                Some((_, _, IpProtocol::Icmp | IpProtocol::Icmpv6, _))
+            ) {
+                self.icmp.push(f.to_vec());
+            }
+        }
+
+        /// Sends an echo request to `to` and returns the ICMP message that
+        /// came back (type and code first), if any.
+        async fn ping(&mut self, to: Ipv4Addr, seq: u16) -> Option<Vec<u8>> {
+            let m = super::super::ping::echo_message(8, 0x4242, seq, b"pumasi ping");
+            let mut f = icmp_frame(
+                EthernetAddress(GATEWAY_MAC),
+                IpAddr::V4(GUEST),
+                IpAddr::V4(to),
+                m,
+            )
+            .unwrap();
+            f[6..12].copy_from_slice(&[0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+            self.icmp.clear();
+            self.dev.tx.push_back(f);
+            for _ in 0..300 {
+                self.pump(20).await;
+                if let Some(f) = self.icmp.pop() {
+                    let (src, dst, _, m) = ip_of(&f).unwrap();
+                    assert_eq!((src, dst), (IpAddr::V4(to), IpAddr::V4(GUEST)));
+                    assert_eq!(super::super::ping::inet_checksum(&[m]), 0, "checksum");
+                    return Some(m.to_vec());
+                }
+            }
+            None
         }
 
         fn tcp(&mut self, to: SocketAddrV4, local_port: u16) -> SocketHandle {
@@ -1706,6 +1989,53 @@ mod tests {
         );
     }
 
+    /// The release gate's pings (1.24): a closed gateway (a warm guest
+    /// before its task) answers "prohibited" even for a public address;
+    /// once open, a public address answers (here 1.1.1.1 goes to
+    /// loopback, as CI runners may not ping out) and a private one is
+    /// refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn guest_pings_through_the_gateway() {
+        let public = Ipv4Addr::new(1, 1, 1, 1);
+        super::super::ping::REDIRECT
+            .lock()
+            .unwrap()
+            .insert(IpAddr::V4(public), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let gw = Gateway::start_with(
+            default_policy(),
+            Options {
+                closed: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut g = FakeGuest::attach(&gw).await;
+        let prohibited = |m: &[u8]| m[0] == 3 && m[1] == 13;
+        let m = g.ping(public, 1).await.expect("an answer");
+        assert!(prohibited(&m), "closed: {m:?}");
+        assert!(!gw.is_open());
+
+        gw.open(NetSpec::default());
+        let m = g
+            .ping(Ipv4Addr::new(10, 1, 2, 3), 2)
+            .await
+            .expect("an answer");
+        assert!(prohibited(&m), "private: {m:?}");
+        // The quoted request is the one sent.
+        assert_eq!(&m[8 + 16..8 + 20], &[10, 1, 2, 3]);
+        match g.ping(public, 3).await {
+            Some(m) => {
+                assert_eq!((m[0], m[1]), (0, 0), "an echo reply: {m:?}");
+                assert_eq!(&m[4..8], &[0x42, 0x42, 0, 3], "the guest's id and sequence");
+                assert_eq!(&m[8..], b"pumasi ping");
+                let used = gw.usage();
+                assert_eq!((used.tx_bytes, used.rx_bytes), (19, 19), "{used:?}");
+            }
+            None => eprintln!("skipping the echo: this user cannot send pings here"),
+        }
+    }
+
     fn v6_octets(ip: IpAddr) -> [u8; 16] {
         match ip {
             IpAddr::V6(v) => v.octets(),
@@ -1725,11 +2055,10 @@ mod tests {
     #[test]
     fn allow_lists_learn_from_dns() {
         let everything: Policy = Arc::new(|ip, _| ip != IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)));
-        let g = Guard {
-            base: everything,
-            spec: spec(&["pypi.org:443", "*.example.com", "1.1.1.1:53"], None),
-            learned: Default::default(),
-        };
+        let g = Guard::new(
+            everything.clone(),
+            Some(spec(&["pypi.org:443", "*.example.com", "1.1.1.1:53"], None)),
+        );
         let a: IpAddr = "151.101.0.223".parse().unwrap();
         let b: IpAddr = "93.184.216.34".parse().unwrap();
         assert!(!g.allows(a, 443), "nothing looked up yet");
@@ -1747,6 +2076,22 @@ mod tests {
             !g.allows("9.9.9.9".parse().unwrap(), 443),
             "the policy first"
         );
+        // Pings (1.24): what the list opens on any port, learned or not.
+        assert!(g.allows_ping(a));
+        assert!(g.allows_ping("1.1.1.1".parse().unwrap()));
+        assert!(!g.allows_ping("8.8.8.8".parse().unwrap()));
+        assert!(!g.allows_ping("9.9.9.9".parse().unwrap()));
+
+        // Closed (a warm guest waiting for its task): nothing at all,
+        // until it opens with the task's list.
+        let closed = Guard::new(everything, None);
+        assert!(!closed.allows(a, 443));
+        assert!(!closed.allows_ping(a));
+        closed.learn("pypi.org", &[a]);
+        closed.open(spec(&["pypi.org:443"], None));
+        assert!(!closed.allows(a, 443), "nothing learned while closed");
+        closed.learn("pypi.org", &[a]);
+        assert!(closed.allows(a, 443));
     }
 
     #[test]
@@ -1814,6 +2159,7 @@ mod tests {
             Options {
                 spec: spec(&[&format!("127.0.0.1:{uport}")], None),
                 ipv6: false,
+                closed: false,
             },
         )
         .await
@@ -1873,6 +2219,7 @@ mod tests {
                 // 1 Mbit/s: 125 kB a second each way.
                 spec: spec(&[], Some(1)),
                 ipv6: false,
+                closed: false,
             },
         )
         .await
@@ -1930,6 +2277,7 @@ mod tests {
             Options {
                 spec: NetSpec::default(),
                 ipv6: true,
+                closed: false,
             },
         )
         .await

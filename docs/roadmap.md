@@ -1059,6 +1059,34 @@ parses recorded SMC and hwmon fan readings. By hand: on the iMac, a
 second network task starts in seconds, the pool shrinks when memory is
 short, and its fan speed shows on the dashboard.
 
+Done in 1.24.0 ([release notes](releases/v1.24.0.md),
+[details](architecture.md#phase-40-microvms-and-old-intel-macs-124)).
+What differs from the plan: Firecracker's warm guests get a card only
+when they were booted for a network task, since its TAP devices are
+made per guest and cannot be swapped when a snapshot loads, so its
+snapshots and its guests for tasks without a network have none; QEMU and
+Virtualization.framework give every warm guest a card. Snapshots are
+Linux only: Firecracker, and QEMU only without KVM, since with KVM it
+boots as fast as it restores (253 ms against 255 in CI); they are made the first time a size is needed
+rather than ahead of time, keyed by CPUs, memory and the card, and kept
+six at most; images are lengthened (sparsely) to 64 GiB so a restored
+guest sees the size it was saved with, and larger ones boot cold. A
+restore that fails turns snapshots off until the agent restarts, and
+`PUMASI_VM_SNAPSHOTS=0` turns them off. The pool keeps 1 GiB or a tenth
+of the memory free and takes at most half, and a ballooned guest counts
+as 80 MiB; QEMU on Windows has no balloon (no QMP client there), and
+Virtualization.framework's balloon is set but not read back. Windows
+hosts ping IPv4 only, and GitHub's runners cannot ping out, so CI pings
+an address on the list through a stand-in on this host (the gateway
+test) and checks in the e2e test that a private address on the list and
+an address off it are refused; the real public ping is checked by hand.
+Fans come as a new agent message (minor 13) and with the metrics push;
+the `fan` alert has no setting of its own: it follows the temperature
+rule and fires after a minute at 0 rpm with a sensor at 80 °C or more,
+since Apple Silicon laptops keep their fans still into the 70s. A hwmon
+fan shows only once it has turned, because board chips list empty
+headers at 0 rpm. Windows reads no fans.
+
 ## 41. GPUs: built-in GPU honeypots, what each task uses, GPU health (1.25)
 
 Why: built-in honeypots (1.20) use no GPU, so GPU results are checked

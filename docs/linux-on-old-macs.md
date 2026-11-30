@@ -66,6 +66,11 @@ sudo apt install -y mbpfan            # fan control; without it Macs run hot or 
 sudo apt install -y bcmwl-kernel-source   # only if you need Wi-Fi (BCM4360)
 ```
 
+The agent reads the fans through `applesmc` (1.24): `pumasi sensors`
+lists them, `pumasi top` and the node's page on the dashboard show their
+speed, and the `fan` alert fires when one stands still for a minute
+while the machine is at 80 °C or more.
+
 For a laptop that should keep working with the lid closed, set
 `HandleLidSwitch=ignore` and `HandleLidSwitchExternalPower=ignore` in
 `/etc/systemd/logind.conf` and run `sudo systemctl restart

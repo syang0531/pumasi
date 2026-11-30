@@ -4479,6 +4479,133 @@ webpush came in 1.23. 1.22 clients see `webpush` webhooks as `json`.
 Replicas of 1.22 do not know the new table, so a cluster with replicas
 upgrades them together, as before.
 
+## Phase 40: MicroVMs and old Intel Macs (1.24)
+
+Release 1.24 lets network tasks start on warm guests, restores first
+tasks from snapshots (Firecracker), gives waiting guests' memory back, passes
+pings through the gateway, and reads fans. The code is in the agent's
+`microvm::ctl` (QMP, Firecracker's API, the vz helper's balloon file),
+`microvm::snap` (snapshots), `microvm::ping` (the host side of a ping),
+`microvm::pool` and `microvm::net`, the guest's `init::snap_wait`, and
+`sensors::smc::fans` and `sensors::hwmon_fans`. The agent protocol stays
+14 and its minor goes to 13 (`FAN_MINOR`); the stored layout (7) is
+unchanged.
+
+### Warm guests with a network card
+
+A warm guest's key (`PoolKey`) gains `net`. Where the main VMM gives VMs
+a card itself (QEMU, vz) every warm guest boots with one, so a key is
+always `net`; Firecracker makes a TAP device per guest, so only guests
+booted for network tasks have one. The guest's gateway starts closed
+(`Gateway::start_closed`): `Guard` holds the task's `NetSpec` behind a
+lock, and while it is `None` every connection, datagram, ping and DNS
+question is refused. `hand_over` opens it with the task's spec
+(`Gateway::open`, which also resets the egress meter and the names the
+guest learned) or leaves it closed for a task without a network, and the
+run reports egress only from an open gateway, so a closed card costs
+nothing.
+
+### Memory given back
+
+With a control channel (`VmSpec::ctl`), QEMU gets `-qmp unix:…` and a
+`virtio-balloon` device with `deflate-on-oom=on`; Firecracker gets an API
+socket and a balloon (`deflate_on_oom`, statistics every second); vz's
+helper adds a `VZVirtioTraditionalMemoryBalloonDeviceConfiguration` and
+reads its target from a `balloon` file next to its config. Sockets live
+in `$TMPDIR/pumasi-vm/` under 20 hex digits, since Unix socket paths are
+short. Once a warm guest says it is ready (`settle`), the agent sets its
+memory to `IDLE_MIB` (80 MiB) unless a task is already waiting for it,
+and `hand_over` sets it back to the full size before the task is
+written. The pool charges a ballooned guest `IDLE_MIB`. Its budget, when
+`WarmConfig::max_mem_mib` is 0 (the default), is half the machine plus a
+reserve of max(1 GiB, a tenth): a guest boots only if free memory minus
+the guests booting leaves its size and the reserve, and the tidier lets
+the oldest waiting guest go while free memory is under the reserve.
+
+### Snapshots
+
+`Snapshots::open` (Linux; Firecracker, or QEMU without KVM, which with
+KVM boots as fast as it restores; a pool, `snapshots` on and
+`PUMASI_VM_SNAPSHOTS` not `0`) keys a directory under `snapshots/` by a
+BLAKE3 hash of the format, the agent's version, the kernel, the guest
+init's name and the VMM binary's path, size and modification time, and
+removes other keys' directories older than a day. A snapshot is per
+`SnapKey` (backend, CPUs, memory, card); six at most, the least used
+removed first.
+
+Making one: when a task finds no warm guest and no snapshot of its key,
+the refill after it boots a guest in snap mode with placeholder disks
+of the fixed sizes every warm guest's disks have (the image disk
+lengthened sparsely to `IMAGE_BYTES`, 64 GiB, so it always matches; a
+larger image boots cold). The guest finds its control disk by a header
+(`SNAP_WAIT_MAGIC`), prints `SNAP_READY_LINE` and polls the disk with
+`O_DIRECT`, having read nothing else. The agent then saves it:
+Firecracker pauses it and `PUT /snapshot/create` (full), QEMU `stop` and
+`migrate file:…`, polled until done; then the VMM is stopped. The
+placeholders stay, because Firecracker reopens them on load.
+
+Restoring: Firecracker starts with only its API socket, `PUT
+/snapshot/load` (paused), `PATCH /drives/dN` to the task's real disks
+and `PATCH /vm` to resume; QEMU starts with the same command line plus
+`-incoming file:…` and gets `cont` once it is paused or `postmigrate`.
+The control disk already holds the wake block (`WAKE_MAGIC` at
+`ControlLayout::WAKE_AT`: the host's time in nanoseconds and 32 random
+bytes), so the guest sets its clock, mixes the bytes in and reseeds the
+kernel's generator (`RNDADDENTROPY`, `RNDRESEEDCRNG`), drops what it
+cached of every disk (`BLKFLSBUF`), and carries on as a warm guest in
+pool mode. A restore that fails marks snapshots broken for the agent's
+run, and tasks boot cold.
+
+### Pings
+
+The gateway takes a guest's ICMP and ICMPv6 echo requests to any
+address other than its own before smoltcp sees them. `Guard::allows_ping`
+applies the address rules of TCP (port 0 for the base policy) and passes
+an address that any allow-list rule names, whatever its port, or one the
+guest learned through DNS. An allowed request goes to `ping::echo` on a
+blocking thread (16 at once at most): an unprivileged ICMP datagram
+socket, else a raw one, with `SO_RCVTIMEO`, matching the reply by source,
+sequence, data and (except on Linux datagram sockets, which rewrite it)
+identifier; on Windows `IcmpSendEcho` (IPv4). The reply goes back to the
+guest as an echo reply from the address, and both directions are
+metered. A refused request gets "administratively prohibited" (type 3
+code 13; ICMPv6 type 1 code 1) at once, so a guest's `ping` fails fast.
+The guest writes `ping_group_range` to "0 2147483647" for a task with a
+network, so every user in it may ping.
+
+### Fans
+
+`MacSensors` gains `fans`: `smc::fans` reads `F{i}Ac`, `F{i}Mn` and
+`F{i}Mx` for `i` below `FNum` (eight at most), decoded by type (`fpe2` on
+Intel, `flt` on Apple Silicon). The Mac reader now opens the SMC on Apple
+Silicon too, for the fan keys only. On Linux `hwmon_fans::read` collects
+`name` and the `fan*` files of each `/sys/class/hwmon/hwmonN`, and
+`hwmon_fans::fans` makes a `Fan` per `fanN_input` (label from
+`fanN_label`, else the device's name and number); `parse_grep` reads the
+same from `grep -r .` output, which is what `pumasi sensors --raw` prints
+on Linux and what the tests record. The reader shows a hwmon fan only
+once it has turned.
+
+The sampler keeps the last fans; the agent sends `FromAgent::Fans`
+(minor 13, only to a control plane of minor 13) between `Metrics` and
+`MetricsExtra`, so they belong to that sample. The control plane keeps
+them on the node's series (`on_fans`) and notes since when a fan has
+stood at 0 rpm while the sample's hottest reading was at `FAN_HOT_C`
+(80 °C) or more. `MetricsPush` gains `fans` at its end (a trailing
+field, so older clients read the rest), which `top`, `metrics NODE` and
+the dashboard's node page read. `wanted_alerts` fires `fan` (a warning,
+`alert.fan`) after `FAN_STOPPED_SECS` (60 s) when the node's temperature
+rule is on; it is in `ALERT_RULES`, so it can be silenced, and counted
+in `pumasi_alerts_firing`.
+
+### Compatibility
+
+A 1.23 control plane never gets fans (the agent checks the minor), and
+a 1.23 agent sends none, so its nodes show no fans and never fire `fan`.
+A 1.23 CLI or dashboard reads a 1.24 `MetricsPush` without its fans.
+Snapshots, warm network guests, the balloon and pings are agent-side
+only and work with any control plane.
+
 ## Not yet
 
 - Remote API: ACME has no DNS-01 (no wildcard certificates) and no
@@ -4496,8 +4623,8 @@ upgrades them together, as before.
   under MPS (Linux, root agent, Volta or newer, root containers) and
   otherwise share memory on trust, and are Docker-only; vGPU is not
   handled.
-- MicroVM network: no ICMP; allow lists and caps are microVM-only (not
-  Docker); IPv6 only where the host has it; egress is
+- MicroVM network: ICMP echo only (IPv4 only from Windows hosts); allow
+  lists and caps are microVM-only (not Docker); IPv6 only where the host has it; egress is
   the node's signed figure; Firecracker without QEMU has a network only
   when the agent runs as root.
 - Cluster management: WASM tasks are stopped without warning when they
@@ -4562,7 +4689,9 @@ upgrades them together, as before.
   The disk challenge proves the work, not where the data was (an agent
   modified to keep it in memory passes), and needs direct I/O; the
   score's counters can lose 5 minutes in a failover.
-- MicroVM: warm guests (1.14) speed up repeated images only; tasks with
-  a network or GPUs and the first task of an image still boot cold (a
-  snapshot pool would cover those), and warm guests under
-  Virtualization.framework and WHPX are checked on real machines only.
+- MicroVM: tasks with GPUs boot cold, and so do first tasks outside
+  Firecracker (QEMU snapshots only without KVM, 1.24);
+  Firecracker's snapshots and its warm guests for tasks without a network
+  have no card; QEMU on Windows has no balloon, and vz's is not read
+  back; warm guests under Virtualization.framework and WHPX are checked
+  on real machines only.

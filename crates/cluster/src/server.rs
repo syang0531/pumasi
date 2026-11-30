@@ -1560,6 +1560,10 @@ async fn agent_session(shared: Arc<Shared>, conn: Connection) -> Result<()> {
                     let mut st = inner.state();
                     st.on_metrics_extra(&node_id, generation, *x);
                 }
+                Ok(Some(FromAgent::Fans(f))) => {
+                    let mut st = inner.state();
+                    st.on_fans(&node_id, generation, f);
+                }
                 Ok(Some(FromAgent::GpuSharing(x))) => {
                     let mut st = inner.state();
                     st.on_gpu_sharing(&node_id, generation, *x);
@@ -1992,6 +1996,7 @@ async fn metrics_wait(
         pumasi_proto::monitor::MetricsPush {
             view: st.metrics_view(node.as_deref(), since_secs)?,
             extra: st.metrics_extra(node.as_deref()),
+            fans: st.fans(node.as_deref()),
         },
     )))
 }

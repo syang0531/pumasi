@@ -381,6 +381,11 @@ pub const TEXTS: &[(&str, &str, &str)] = &[
     ),
     ("alert.temperature", "{0} is at {1} °C", "{0} 온도 {1} °C"),
     (
+        "alert.fan",
+        "fan {1} of {0} stands still at {2} °C",
+        "{0}의 팬 {1}이(가) {2} °C에서 멈춤",
+    ),
+    (
         "alert.smart.failed",
         "drive {0} of {1} fails its SMART health check",
         "{1}의 드라이브 {0} SMART 상태 검사 실패",

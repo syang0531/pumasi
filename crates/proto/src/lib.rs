@@ -86,7 +86,7 @@ pub const CONFIDENTIAL_PROTOCOL: u32 = 14;
 /// does not know them), and each side sends a newer message only to a
 /// peer whose minor has it. The protocol version itself stays, so a
 /// cluster upgrades in any order and without `--force`.
-pub const PROTOCOL_MINOR: u32 = 12;
+pub const PROTOCOL_MINOR: u32 = 13;
 /// The first minor with sleep and wake (1.5): the agent says when its
 /// machine is about to sleep ([`msg::FromAgent::Sleeping`]) and how it
 /// sleeps and wakes ([`msg::FromAgent::Power`]), and sends magic packets
@@ -152,6 +152,9 @@ pub const VERIFY_MINOR: u32 = 11;
 /// ([`msg::FromAgent::Checkpointed`]), and says what each run used
 /// ([`msg::ReportTail::usage`]).
 pub const RUN_MINOR: u32 = 12;
+/// The first minor with the 1.24 fans: the agent sends its fans' speeds
+/// ([`msg::FromAgent::Fans`]) with each sample.
+pub const FAN_MINOR: u32 = 13;
 /// The protocol version as a literal, so it can be baked into
 /// [`BUILD_INFO`] with `concat!`.
 macro_rules! protocol_version {

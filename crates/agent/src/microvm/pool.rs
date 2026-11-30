@@ -9,7 +9,11 @@
 //! the mounts, which on an old Intel Mac are most of a short task.
 //!
 //! The pool is bounded by a number of guests and by memory, stays empty on
-//! battery power, and lets guests go after some idle minutes. A guest whose
+//! battery power, and lets guests go after some idle minutes. Since 1.24
+//! the memory bound follows the machine's free memory rather than a fixed
+//! share of it: a guest boots only while enough stays free, guests go when
+//! free memory runs short, and an idle guest gives most of its memory back
+//! through its balloon (charged at [`IDLE_MIB`] while it waits). A guest whose
 //! host went away (an agent restart) powers itself off after the same idle
 //! limit. Should a backend not pass the control disk's new contents to the
 //! guest (the guest never says it got the task), the pool turns itself off
@@ -31,11 +35,14 @@ use crate::tempdir::TempDir;
 pub struct WarmConfig {
     /// Guests kept booted at most (0 turns the pool off).
     pub max: usize,
-    /// Memory all warm guests together may be given, in MiB (0: a quarter
-    /// of the machine's memory).
+    /// Memory all warm guests together may be given, in MiB (0: whatever
+    /// leaves [`reserve_mib`] free, up to half the machine, 1.24).
     pub max_mem_mib: u64,
     /// How long a warm guest waits for a task before it is let go.
     pub idle: Duration,
+    /// Whether first tasks restore a saved guest where the backend can
+    /// (1.24; `PUMASI_VM_SNAPSHOTS=0` also turns it off).
+    pub snapshots: bool,
 }
 
 impl Default for WarmConfig {
@@ -44,6 +51,7 @@ impl Default for WarmConfig {
             max: DEFAULT_WARM_VMS,
             max_mem_mib: 0,
             idle: DEFAULT_IDLE,
+            snapshots: true,
         }
     }
 }
@@ -56,14 +64,27 @@ pub const DEFAULT_IDLE: Duration = Duration::from_secs(10 * 60);
 pub const READY_TIMEOUT: Duration = Duration::from_secs(90);
 /// How long a ready guest has to say it got the task.
 pub const TAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// What an idle warm guest keeps of its memory once its balloon took the
+/// rest (1.24), in MiB: the kernel, the init and its mounts.
+pub const IDLE_MIB: u64 = 80;
+
+/// Memory the pool leaves free when it follows free memory (1.24): a
+/// tenth of the machine, at least 1 GiB.
+pub fn reserve_mib(total_mib: u64) -> u64 {
+    (total_mib / 10).max(1024)
+}
 
 /// What a warm guest was booted for: a task fits it when it runs the same
-/// image with the same CPUs and memory.
+/// image with the same CPUs and memory, and with a network card when it
+/// needs one (1.24).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PoolKey {
     pub digest: String,
     pub vcpus: u32,
     pub mem_mib: u64,
+    /// The guest has a network card on a closed gateway, which the task
+    /// that takes it opens with its allow list.
+    pub net: bool,
 }
 
 /// A booted guest waiting for its task, and its disks.
@@ -76,12 +97,45 @@ pub struct WarmVm {
     pub control: PathBuf,
     pub output: PathBuf,
     pub spawned: Instant,
+    /// How to reach its VMM, for the balloon (1.24).
+    pub ctl: Option<super::ctl::VmCtl>,
+    /// Its balloon holds all but [`IDLE_MIB`] of its memory.
+    pub ballooned: bool,
+    /// It came from a snapshot.
+    pub restored: bool,
+    /// Its control socket, removed with it.
+    pub sock: Option<super::ctl::SockFile>,
+    /// Its network card's gateway, closed until a task takes it (1.24).
+    pub gateway: Option<super::net::Gateway>,
+    /// Firecracker's TAP device for that card.
+    #[cfg(target_os = "linux")]
+    pub tap: Option<super::tap::Tap>,
 }
 
 impl WarmVm {
     fn alive(&mut self) -> bool {
         matches!(self.running.child.try_wait(), Ok(None))
     }
+
+    /// The memory it takes from the machine while it waits, as the pool
+    /// counts it.
+    fn charge(&self) -> u64 {
+        if self.ballooned {
+            IDLE_MIB.min(self.key.mem_mib)
+        } else {
+            self.key.mem_mib
+        }
+    }
+}
+
+/// Free memory in MiB, as the pool asks for it (tests give their own).
+pub type FreeMemory = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+/// The machine's available memory in MiB.
+pub fn free_mib() -> u64 {
+    let mut s = sysinfo::System::new();
+    s.refresh_memory();
+    s.available_memory() >> 20
 }
 
 #[derive(Default)]
@@ -101,6 +155,9 @@ pub struct WarmPool {
     pub config: WarmConfig,
     /// Memory warm guests may take together, in MiB.
     mem_budget: u64,
+    /// Free memory to keep when following it (0: a fixed budget).
+    reserve: u64,
+    free: FreeMemory,
     state: Mutex<State>,
     /// Wakes tasks waiting for a booting guest.
     changed: tokio::sync::Notify,
@@ -108,17 +165,30 @@ pub struct WarmPool {
 
 impl WarmPool {
     pub fn new(config: WarmConfig, machine_mem_mib: u64) -> Arc<Self> {
-        let mem_budget = if config.max_mem_mib > 0 {
-            config.max_mem_mib
+        Self::with_free(config, machine_mem_mib, Arc::new(free_mib))
+    }
+
+    /// A pool that asks `free` how much memory is free.
+    pub fn with_free(config: WarmConfig, machine_mem_mib: u64, free: FreeMemory) -> Arc<Self> {
+        let (mem_budget, reserve) = if config.max_mem_mib > 0 {
+            (config.max_mem_mib, 0)
         } else {
-            machine_mem_mib / 4
+            (machine_mem_mib / 2, reserve_mib(machine_mem_mib))
         };
         Arc::new(Self {
             config,
             mem_budget,
+            reserve,
+            free,
             state: Mutex::default(),
             changed: tokio::sync::Notify::new(),
         })
+    }
+
+    /// Whether a task waits for a guest of `key` that is booting: then its
+    /// balloon stays empty.
+    pub fn awaited(&self, key: &PoolKey) -> bool {
+        self.state.lock().unwrap().waiting.contains(key)
     }
 
     /// Whether warm guests are used at all here.
@@ -195,12 +265,23 @@ impl WarmPool {
         if spare >= 1 {
             return false;
         }
+        // Following free memory (1.24): what booting guests will take is
+        // not free yet either.
+        let free = if self.reserve > 0 {
+            let booting: u64 = st.booting.iter().map(|k| k.mem_mib).sum();
+            Some((self.free)().saturating_sub(booting))
+        } else {
+            None
+        };
+        if free.is_some_and(|f| f < key.mem_mib + self.reserve) {
+            return false;
+        }
         loop {
             let count = st.vms.len() + st.booting.len();
             let mem: u64 = st
                 .vms
                 .iter()
-                .map(|v| v.key.mem_mib)
+                .map(WarmVm::charge)
                 .chain(st.booting.iter().map(|k| k.mem_mib))
                 .sum();
             if count < self.config.max && mem + key.mem_mib <= self.mem_budget {
@@ -278,6 +359,26 @@ impl WarmPool {
         let idle = self.config.idle;
         st.vms
             .retain_mut(|v| v.alive() && v.spawned.elapsed() < idle);
+        // Memory short (1.24): the oldest guests go until what they took
+        // would cover it.
+        if self.reserve > 0 && !st.vms.is_empty() {
+            let free = (self.free)();
+            let mut short = self.reserve.saturating_sub(free);
+            if short > 0 {
+                st.vms.sort_by_key(|v| v.spawned);
+                let mut gone = 0;
+                while short > 0 && gone < st.vms.len() {
+                    short = short.saturating_sub(st.vms[gone].charge());
+                    gone += 1;
+                }
+                info!(
+                    count = gone,
+                    free_mib = free,
+                    "memory is short: stopping warm microVMs"
+                );
+                st.vms.drain(..gone);
+            }
+        }
     }
 
     /// How many guests are warm now, and how many are booting.
@@ -395,13 +496,21 @@ fn keys(pool: &WarmPool) -> std::collections::HashMap<PoolKey, usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
 
     fn key(d: &str, mem: u64) -> PoolKey {
         PoolKey {
             digest: d.into(),
             vcpus: 1,
             mem_mib: mem,
+            net: false,
         }
+    }
+
+    /// A pool on an 8 GiB machine with all of it free, whatever this
+    /// machine has free (CI runners can have little).
+    fn roomy(config: WarmConfig) -> Arc<WarmPool> {
+        WarmPool::with_free(config, 8 << 10, Arc::new(|| 8 << 10))
     }
 
     #[test]
@@ -410,7 +519,7 @@ mod tests {
             WarmConfig {
                 max: 2,
                 max_mem_mib: 1024,
-                idle: DEFAULT_IDLE,
+                ..Default::default()
             },
             16 << 10,
         );
@@ -431,7 +540,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_task_waits_for_the_guest_booting_for_it() {
-        let pool = WarmPool::new(WarmConfig::default(), 8 << 10);
+        let pool = roomy(WarmConfig::default());
         // Nothing booting: no wait.
         let t = std::time::Instant::now();
         assert!(
@@ -466,9 +575,51 @@ mod tests {
         assert!(pool.state.lock().unwrap().waiting.is_empty());
     }
 
+    /// The pool follows free memory (1.24): a guest boots only while it
+    /// leaves the reserve free, and guests go when memory runs short.
+    #[test]
+    fn the_pool_follows_free_memory() {
+        let free = Arc::new(std::sync::atomic::AtomicU64::new(8 << 10));
+        let f = free.clone();
+        let pool = WarmPool::with_free(
+            WarmConfig {
+                max: 8,
+                ..Default::default()
+            },
+            8 << 10,
+            Arc::new(move || f.load(Ordering::Relaxed)),
+        );
+        // 8 GiB machine: 1 GiB reserve, at most 4 GiB of guests.
+        assert_eq!(reserve_mib(8 << 10), 1024);
+        assert!(pool.may_boot(&key("a", 2048)));
+        // 8192 free less the 2048 booting leaves 6144: 2048 more fit.
+        assert!(pool.may_boot(&key("b", 2048)));
+        // The budget (half the machine) is full.
+        assert!(!pool.may_boot(&key("c", 512)));
+        pool.boot_failed(&key("a", 2048));
+        pool.boot_failed(&key("b", 2048));
+        // Little free memory: nothing boots.
+        free.store(1500, Ordering::Relaxed);
+        assert!(!pool.may_boot(&key("c", 512)));
+        free.store(1600, Ordering::Relaxed);
+        assert!(pool.may_boot(&key("c", 512)));
+        pool.boot_failed(&key("c", 512));
+        assert!(!pool.awaited(&key("c", 512)));
+        // A fixed budget ignores free memory.
+        let fixed = WarmPool::with_free(
+            WarmConfig {
+                max_mem_mib: 1024,
+                ..Default::default()
+            },
+            8 << 10,
+            Arc::new(|| 0),
+        );
+        assert!(fixed.may_boot(&key("a", 512)));
+    }
+
     #[test]
     fn battery_and_breakage_turn_it_off() {
-        let pool = WarmPool::new(WarmConfig::default(), 8 << 10);
+        let pool = roomy(WarmConfig::default());
         pool.tidy(true);
         assert!(!pool.may_boot(&key("a", 256)));
         pool.tidy(false);

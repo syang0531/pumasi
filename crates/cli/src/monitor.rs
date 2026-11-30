@@ -15,9 +15,9 @@ use pumasi_proto::{
     manage::Selector,
     monitor::{
         AlertOverride, AlertPolicy, AlertTuning, AlertTuningView, AlertsView, EventLevel,
-        EventView, FailureRate, LogChunk, MetricsView, NetView, NodeMetricsView, STORE_LINK,
-        SilenceSpec, WebhookFormat, WebhookSpec, human_bps, human_duration, human_rtt,
-        parse_opt_percent, parse_opt_secs, parse_switch,
+        EventView, FailureRate, Fan, LogChunk, MetricsView, NetView, NodeMetricsView, STORE_LINK,
+        SilenceSpec, WebhookFormat, WebhookSpec, describe_fans, human_bps, human_duration,
+        human_rtt, parse_opt_percent, parse_opt_secs, parse_switch,
     },
     msg::{AdminOp, AdminResponse, TaskState},
     store::format_size,
@@ -206,9 +206,30 @@ pub async fn top(home: &Path, admin: &AdminArgs, interval: &str, once: bool) -> 
     let every = Duration::from_millis(parse_duration_ms(interval)?.max(500));
     let client = connect_admin(home, admin).await?;
     let tty = std::io::stdout().is_terminal();
+    // 1.24: the fans come with the push call; a control plane older than
+    // 1.15 does not know it.
+    let mut push = true;
     loop {
-        let m = metrics(&client, None, 0).await?;
-        let text = render_top(&m);
+        let (m, fans) = if push {
+            match client
+                .call(AdminOp::MetricsWait {
+                    node: None,
+                    since_secs: 0,
+                    after_unix: 0,
+                    wait_secs: 0,
+                })
+                .await
+            {
+                Ok(AdminResponse::MetricsPush(p)) => (p.view, p.fans),
+                _ => {
+                    push = false;
+                    continue;
+                }
+            }
+        } else {
+            (metrics(&client, None, 0).await?, Vec::new())
+        };
+        let text = render_top(&m, &fans);
         let mut out = std::io::stdout().lock();
         if tty && !once {
             // Home, clear the screen.
@@ -229,7 +250,7 @@ pub async fn top(home: &Path, admin: &AdminArgs, interval: &str, once: bool) -> 
     Ok(0)
 }
 
-pub fn render_top(m: &MetricsView) -> String {
+pub fn render_top(m: &MetricsView, fans: &[(String, Vec<Fan>)]) -> String {
     let mut s = String::new();
     let c = &m.cluster;
     let queued: u32 = c.queued.iter().map(|(_, n)| n).sum();
@@ -258,11 +279,25 @@ pub fn render_top(m: &MetricsView) -> String {
         c.runs_succeeded, c.runs_failed, c.preemptions, c.check_mismatches
     ));
     s.push_str(&format!(
-        "{:<16} {:<8} {:>5} {:>5} {:>5} {:>19} {:>5} {:>23} {:>6} {:>14}\n",
-        "NODE", "STATE", "TASKS", "CPU", "LOAD", "MEMORY", "DISK", "NET IN / OUT", "TEMP", "GPU"
+        "{:<16} {:<8} {:>5} {:>5} {:>5} {:>19} {:>5} {:>23} {:>6} {:>14} {:>11}\n",
+        "NODE",
+        "STATE",
+        "TASKS",
+        "CPU",
+        "LOAD",
+        "MEMORY",
+        "DISK",
+        "NET IN / OUT",
+        "TEMP",
+        "GPU",
+        "FANS (RPM)"
     ));
     for n in &m.nodes {
-        s.push_str(&node_row(n));
+        let f = fans
+            .iter()
+            .find(|(id, _)| *id == n.id)
+            .map_or(&[][..], |(_, f)| f.as_slice());
+        s.push_str(&node_row(n, f));
         s.push('\n');
     }
     if m.nodes.is_empty() {
@@ -271,7 +306,7 @@ pub fn render_top(m: &MetricsView) -> String {
     s
 }
 
-fn node_row(n: &NodeMetricsView) -> String {
+fn node_row(n: &NodeMetricsView, fans: &[Fan]) -> String {
     let state = if n.online { "online" } else { "offline" };
     let tasks = format!("{}/{}", n.running, n.slots);
     let Some(l) = n.latest.as_ref().filter(|_| n.online) else {
@@ -311,7 +346,7 @@ fn node_row(n: &NodeMetricsView) -> String {
         format!("{:.1}", l.load1)
     };
     format!(
-        "{:<16} {:<8} {:>5} {:>4.0}% {:>5} {:>19} {:>5} {:>23} {:>6} {:>14}",
+        "{:<16} {:<8} {:>5} {:>4.0}% {:>5} {:>19} {:>5} {:>23} {:>6} {:>14} {:>11}",
         truncate(&n.name, 16),
         state,
         tasks,
@@ -321,7 +356,8 @@ fn node_row(n: &NodeMetricsView) -> String {
         percent(l.disk_used, l.disk_total),
         format!("{} / {}", rate(n.net_rx_bps), rate(n.net_tx_bps)),
         temp,
-        gpu
+        gpu,
+        describe_fans(fans)
     )
 }
 
@@ -347,7 +383,7 @@ pub async fn show_metrics(
     let m = metrics(&client, node.clone(), ask).await?;
     // 1.15: what came with the node's last sample (a 1.14 control plane
     // does not know the call).
-    let extra = match &node {
+    let (extra, fans) = match &node {
         Some(id) => match client
             .call(AdminOp::MetricsWait {
                 node: Some(id.clone()),
@@ -357,12 +393,13 @@ pub async fn show_metrics(
             })
             .await
         {
-            Ok(AdminResponse::MetricsPush(p)) => {
-                m.nodes.first().and_then(|n| p.extra_of(&n.id).cloned())
-            }
-            _ => None,
+            Ok(AdminResponse::MetricsPush(p)) => match m.nodes.first() {
+                Some(n) => (p.extra_of(&n.id).cloned(), p.fans_of(&n.id).to_vec()),
+                None => (None, Vec::new()),
+            },
+            _ => (None, Vec::new()),
         },
-        None => None,
+        None => (None, Vec::new()),
     };
     client.close().await;
     if let Output::Json = output {
@@ -370,7 +407,7 @@ pub async fn show_metrics(
         return Ok(0);
     }
     let Some(_) = node else {
-        print!("{}", render_top(&m));
+        print!("{}", render_top(&m, &[]));
         return Ok(0);
     };
     let Some(n) = m.nodes.first() else {
@@ -416,6 +453,9 @@ pub async fn show_metrics(
     }
     if let Some(w) = extra.and_then(|e| e.cpu_power_w) {
         println!("cpu package power: {w:.1} W");
+    }
+    for f in &fans {
+        println!("fan {}: {} rpm", f.label, f.rpm);
     }
     Ok(0)
 }
@@ -1190,7 +1230,23 @@ mod tests {
                 ..Default::default()
             },
         };
-        let text = render_top(&m);
+        let fans = vec![(
+            "a".to_string(),
+            vec![
+                pumasi_proto::monitor::Fan {
+                    label: "CPU".into(),
+                    rpm: 1798,
+                    ..Default::default()
+                },
+                pumasi_proto::monitor::Fan {
+                    label: "rear".into(),
+                    rpm: 0,
+                    ..Default::default()
+                },
+            ],
+        )];
+        let text = render_top(&m, &fans);
+        assert!(text.contains("1798/0"), "{text}");
         assert!(text.contains("30 queued (p10: 5, p0: 25)"), "{text}");
         assert!(text.contains("desktop"));
         assert!(text.contains("45%"));

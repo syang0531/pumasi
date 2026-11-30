@@ -13,7 +13,8 @@ use pumasi_proto::{
     energy::{EnergyView, format_wh, format_won},
     manage::NodeEdit,
     monitor::{
-        MetricsView, NetView, NodeMetricsExtra, NodeMetricsView, STORE_LINK, human_bps, human_rtt,
+        Fan, MetricsView, NetView, NodeMetricsExtra, NodeMetricsView, STORE_LINK, human_bps,
+        human_rtt,
     },
     msg::{AdminOp, AdminResponse, NodeView},
     power::{NodePowerView, format_mac},
@@ -404,7 +405,7 @@ async fn render_detail(ctx: &Ctx, id: &str, range: &str) -> anyhow::Result<Respo
     };
     let bottom = html! {
         div #charts data-sse=(stream) {
-            (charts_block(l, mv.as_ref(), None, since, "page"))
+            (charts_block(l, mv.as_ref(), None, &[], since, "page"))
         }
         div class="cols" {
             (perf(l, &n))
@@ -678,7 +679,7 @@ pub async fn chart_stream(
     };
     let events = n0_future::stream::unfold(state, |mut s| async move {
         loop {
-            let (mv, extra) = if s.push {
+            let (mv, extra, fans) = if s.push {
                 let after = if s.first {
                     0
                 } else {
@@ -693,8 +694,9 @@ pub async fn chart_stream(
                 match s.ctx.call(op).await {
                     Ok(AdminResponse::MetricsPush(p)) => {
                         let extra = p.extra_of(&s.node).cloned();
+                        let fans = p.fans_of(&s.node).to_vec();
                         let mv = p.view.nodes.into_iter().find(|x| x.id == s.node);
-                        (mv, extra)
+                        (mv, extra, fans)
                     }
                     // An older control plane does not know the call: ask
                     // every 2 s from now on.
@@ -708,7 +710,11 @@ pub async fn chart_stream(
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 }
                 let m = metrics(&s.ctx, Some(s.node.clone()), s.since).await;
-                (m.nodes.into_iter().find(|x| x.id == s.node), None)
+                (
+                    m.nodes.into_iter().find(|x| x.id == s.node),
+                    None,
+                    Vec::new(),
+                )
             };
             s.first = false;
             let key = mv.as_ref().map(|v| (v.latest_unix, v.series.len()));
@@ -717,7 +723,7 @@ pub async fn chart_stream(
             }
             s.last = key;
             let source = if s.push { "push" } else { "poll" };
-            let html = charts_block(s.ctx.l, mv.as_ref(), extra.as_ref(), s.since, source)
+            let html = charts_block(s.ctx.l, mv.as_ref(), extra.as_ref(), &fans, s.since, source)
                 .into_string()
                 .replace(['\n', '\r'], " ");
             let ev = Event::default().event("charts").data(html);
@@ -736,6 +742,7 @@ fn charts_block(
     l: Lang,
     mv: Option<&NodeMetricsView>,
     extra: Option<&NodeMetricsExtra>,
+    fans: &[Fan],
     since: u64,
     source: &str,
 ) -> Markup {
@@ -745,6 +752,26 @@ fn charts_block(
             @if let Some(w) = extra.and_then(|e| e.cpu_power_w) {
                 p class="dim" data-cpu-power=(format!("{w:.1}")) {
                     (l.t("CPU package power", "CPU 패키지 전력")) ": " strong { (format!("{w:.1} W")) }
+                }
+            }
+            // The fans (1.24); a stopped one stands out.
+            @if !fans.is_empty() {
+                p class="dim" data-fans=(fans.len()) {
+                    (l.t("Fans", "팬")) ": "
+                    @for (i, f) in fans.iter().enumerate() {
+                        @if i > 0 { ", " }
+                        span data-fan=(f.label) data-rpm=(f.rpm) {
+                            (f.label) " "
+                            @if f.rpm == 0 {
+                                strong class="warn" { (l.t("stopped", "멈춤")) }
+                            } @else {
+                                strong { (f.rpm) " rpm" }
+                            }
+                            @if let (Some(a), Some(b)) = (f.min_rpm, f.max_rpm) {
+                                " (" (a) "–" (b) ")"
+                            }
+                        }
+                    }
                 }
             }
             (charts_or_empty(l, mv, since))

@@ -35,6 +35,10 @@ pub struct Sampler {
     mac: crate::sensors::Reader,
     /// GPU hwmon and RAPL (Linux, 1.15).
     linux: crate::gpu::hwmon::Sensors,
+    /// Fans on Linux (1.24); Macs' come with [`Self::mac`].
+    linux_fans: crate::sensors::hwmon_fans::Reader,
+    /// The fans the last sample found.
+    fans: Vec<pumasi_proto::monitor::Fan>,
     samples: u64,
 }
 
@@ -61,8 +65,15 @@ impl Sampler {
             nvml,
             mac: crate::sensors::Reader::new(),
             linux: crate::gpu::hwmon::Sensors::default(),
+            linux_fans: Default::default(),
+            fans: Vec::new(),
             samples: 0,
         }
+    }
+
+    /// The fans the last [`Self::sample`] found (1.24).
+    pub fn fans(&self) -> &[pumasi_proto::monitor::Fan] {
+        &self.fans
     }
 
     /// One sample, and what goes beyond [`NodeMetrics`] (1.15).
@@ -149,6 +160,15 @@ impl Sampler {
                 rapl.uncore_w,
             );
         }
+        // Fans (1.24): the SMC on Macs, hwmon on Linux; Windows has no
+        // reading that works without a vendor's tool.
+        self.fans = if cfg!(target_os = "macos") {
+            mac.fans.clone()
+        } else if cfg!(target_os = "linux") {
+            self.linux_fans.read()
+        } else {
+            Vec::new()
+        };
         let load1 = if cfg!(windows) {
             0.0
         } else {

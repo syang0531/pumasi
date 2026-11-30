@@ -330,6 +330,19 @@ jobs:
           cargo run -p pumasi-cli -- vm status --vm-dir "$VM_DIR" --vm-backend ${{ matrix.backend }}
       - name: Private registry for the private image test
         run: scripts/ci/private-registry.sh
+      # 1.24: the gateway answers a guest's pings with its own ICMP
+      # sockets, which a user may open only inside this range.
+      - name: Let the runner user send pings
+        run: sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
+      - name: Warm guests give memory back; a snapshot restores faster than a boot
+        env:
+          PUMASI_TEST_VM_DIR: ${{ env.VM_DIR }}
+          PUMASI_TEST_VM_BACKEND: ${{ matrix.backend }}
+        run: |
+          cargo test -p pumasi-agent --lib microvm::tests::vm_ -- --nocapture --test-threads 1 2>&1 | tee vm-lib.txt
+          grep -q "test result: ok. 2 passed" vm-lib.txt
+          # Firecracker always snapshots; QEMU with KVM does not (no gain).
+          if [ "${{ matrix.backend }}" = firecracker ] && grep -q "skipping" vm-lib.txt; then exit 1; fi
       - name: End-to-end test (cluster, invited provider, microVM jobs, private image)
         env:
           PUMASI_TEST_VM_DIR: ${{ env.VM_DIR }}
@@ -349,10 +362,20 @@ jobs:
           agent=$(cargo test -p pumasi-agent --lib --no-run --message-format=json \
             | jq -r 'select(.reason == "compiler-artifact" and .target.name == "pumasi_agent" and .profile.test and .executable != null) | .executable' | tail -n1)
           sudo "$agent" microvm::tap --ignored --nocapture
-          sudo -E "$e2e" microvm_network_allow_lists_udp_and_egress --nocapture 2>&1 | tee tap-e2e.txt
-          # It ran, rather than skipped for want of a network.
-          ! grep -q "skipping" tap-e2e.txt
-          grep -q "test result: ok. 1 passed" tap-e2e.txt
+          # The VM directory by name: `sudo -E` does not keep it on the
+          # runner, and a test without it skips (1.24).
+          as_root() {
+            sudo env PUMASI_TEST_VM_DIR="$PUMASI_TEST_VM_DIR" PUMASI_TEST_VM_BACKEND="$PUMASI_TEST_VM_BACKEND" "$@"
+          }
+          as_root "$e2e" microvm_network_allow_lists_udp_and_egress --nocapture 2>&1 | tee tap-e2e.txt
+          # 1.24: a network task on a warm guest, and pings, through TAP.
+          as_root "$e2e" microvm_network_task_starts_on_a_warm_guest --nocapture 2>&1 | tee tap-warm.txt
+          # They ran, rather than skipped for want of a network. (`! grep`
+          # alone would not stop the step: `set -e` ignores it.)
+          for f in tap-e2e.txt tap-warm.txt; do
+            if grep -q "skipping" "$f"; then echo "skipped: $f"; exit 1; fi
+            grep -q "test result: ok. 1 passed" "$f"
+          done
       - name: Run the word count example's Python image in a microVM
         run: |
           cargo run -p pumasi-cli -- vm run --vm-dir "$VM_DIR" --vm-backend ${{ matrix.backend }} \

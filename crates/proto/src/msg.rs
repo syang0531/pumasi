@@ -662,6 +662,11 @@ pub enum FromAgent {
         task: TaskRef,
         checkpoint: StoredOutput,
     },
+    // Minor 13 (1.24) from here.
+    /// The machine's fans as its last [`FromAgent::Metrics`] found them
+    /// (none where they cannot be read), sent between it and
+    /// [`FromAgent::MetricsExtra`].
+    Fans(Vec<crate::monitor::Fan>),
 }
 
 // ---------------------------------------------------------------------------

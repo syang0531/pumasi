@@ -32,6 +32,16 @@
 //! ([`ControlLayout`]) and the guest goes on as in run mode. A guest runs
 //! one task and powers off, warm or not.
 //!
+//! In snap mode (1.24) the guest boots without touching its disks beyond
+//! finding the control disk (it starts with [`SNAP_WAIT_MAGIC`]), prints
+//! [`SNAP_READY_LINE`] and polls that disk. The host saves the VM there
+//! (a Firecracker snapshot, QEMU's saved state) and stops it. A restored
+//! copy runs with other disk files of the same sizes in the same places:
+//! when its control disk starts with [`CONTROL_MAGIC`], it sets the clock
+//! and reseeds its random numbers from the wake block
+//! ([`ControlLayout::WAKE_AT`]), drops what it cached of every disk, and
+//! goes on as a warm guest in pool mode.
+//!
 //! The control disk also carries a stop request (checkpoints, 1.14): the
 //! guest sends the task `SIGTERM` when it sees [`StopRequest::Term`] and
 //! `SIGKILL` at [`StopRequest::Kill`], then writes the result with what the
@@ -90,6 +100,15 @@ pub const MAX_CHECKPOINT_FILES: usize = 100_000;
 pub const POOL_READY_LINE: &str = "pumasi-guest: ready";
 pub const POOL_TASK_LINE: &str = "pumasi-guest: task received";
 
+/// The console line a guest booted for a snapshot prints when the host
+/// may save it (1.24).
+pub const SNAP_READY_LINE: &str = "pumasi-guest: snapshot ready";
+/// The control disk of a guest booted for a snapshot starts with this;
+/// a restored copy waits until its control disk starts with
+/// [`CONTROL_MAGIC`] instead.
+pub const SNAP_WAIT_MAGIC: &[u8; 16] = b"PUMASI-SNAPWAIT1";
+const WAKE_MAGIC: &[u8; 16] = b"PUMASI-WAKE-0001";
+
 /// The control disk starts with this.
 pub const CONTROL_MAGIC: &[u8; 16] = b"PUMASI-CONTROL01";
 const TASK_MAGIC: &[u8; 16] = b"PUMASI-TASK-0001";
@@ -104,6 +123,8 @@ impl ControlLayout {
     pub const STOP_AT: u64 = 4096;
     /// The task header (length and SHA-256 of the input tar), one block.
     pub const TASK_AT: u64 = 8192;
+    /// A restored snapshot's wake block (1.24): the time and a seed.
+    pub const WAKE_AT: u64 = 12288;
     /// The input tar of the task, up to the end of the disk.
     pub const DATA_AT: u64 = 1 << 20;
 }
@@ -116,6 +137,36 @@ pub fn control_head(idle_secs: u64) -> Vec<u8> {
     b[..16].copy_from_slice(CONTROL_MAGIC);
     b[16..24].copy_from_slice(&idle_secs.to_le_bytes());
     b
+}
+
+/// The first block of a control disk a guest booted for a snapshot waits
+/// on (1.24).
+pub fn snap_wait_head() -> Vec<u8> {
+    let mut b = vec![0u8; 4096];
+    b[..16].copy_from_slice(SNAP_WAIT_MAGIC);
+    b
+}
+
+/// The wake block of a restored snapshot (1.24): the host's time in
+/// nanoseconds since 1970 and 32 random bytes, so copies of one saved VM
+/// neither keep the time it was saved at nor share their random numbers.
+pub fn wake_block(unix_nanos: u64, seed: &[u8; 32]) -> Vec<u8> {
+    let mut b = vec![0u8; 4096];
+    b[..16].copy_from_slice(WAKE_MAGIC);
+    b[16..24].copy_from_slice(&unix_nanos.to_le_bytes());
+    b[24..56].copy_from_slice(seed);
+    b
+}
+
+/// The time and seed in a wake block.
+pub fn parse_wake(b: &[u8]) -> Option<(u64, [u8; 32])> {
+    if b.len() < 56 || &b[..16] != WAKE_MAGIC {
+        return None;
+    }
+    Some((
+        u64::from_le_bytes(b[16..24].try_into().ok()?),
+        b[24..56].try_into().ok()?,
+    ))
 }
 
 /// The idle limit in a control disk's first block.
@@ -551,6 +602,13 @@ mod tests {
         }
         assert_eq!(StopRequest::parse(&[0u8; 4096]), None);
         assert!(control_head(0).starts_with(CONTROL_MAGIC));
+        assert!(snap_wait_head().starts_with(SNAP_WAIT_MAGIC));
+        assert_eq!(control_idle_secs(&snap_wait_head()), None);
+        let seed = [7u8; 32];
+        let w = wake_block(1_700_000_000_123_456_789, &seed);
+        assert_eq!(w.len(), 4096);
+        assert_eq!(parse_wake(&w), Some((1_700_000_000_123_456_789, seed)));
+        assert_eq!(parse_wake(&control_head(0)), None);
     }
 
     #[test]

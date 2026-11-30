@@ -4875,6 +4875,66 @@ mod tests {
     }
 
     #[test]
+    fn a_fan_standing_still_while_hot_raises_an_alert() {
+        use pumasi_proto::monitor::{Fan, NodeMetrics};
+        let mut st = state();
+        let (a, _rx) = join(&mut st, "a", vec![Executor::Wasm], None);
+        let generation = st.nodes[&a].generation;
+        let fans = |rpm| {
+            vec![Fan {
+                label: "Exhaust".into(),
+                rpm,
+                min_rpm: Some(1200),
+                max_rpm: Some(2700),
+            }]
+        };
+        let sample = |st: &mut State, t: f32, rpm| {
+            st.on_metrics(
+                &a,
+                generation,
+                NodeMetrics {
+                    temp_c: Some(t),
+                    ..Default::default()
+                },
+            );
+            st.on_fans(&a, generation, fans(rpm));
+        };
+        let rules = |st: &mut State| -> Vec<String> {
+            st.tick_monitor();
+            st.alerts_view()
+                .firing
+                .into_iter()
+                .map(|a| a.rule)
+                .collect()
+        };
+        sample(&mut st, 85.0, 0);
+        assert_eq!(st.fans(None), vec![(a.clone(), fans(0))]);
+        assert!(rules(&mut st).is_empty(), "not for a minute yet");
+        let back = |st: &mut State| {
+            let s = st.monitor.series.get_mut(&a).unwrap();
+            s.fan_stopped.as_mut().unwrap().0 -= pumasi_proto::monitor::FAN_STOPPED_SECS;
+        };
+        back(&mut st);
+        sample(&mut st, 86.0, 0);
+        assert_eq!(rules(&mut st), ["fan"]);
+        let msg = &st.alerts_view().firing[0].message;
+        assert!(msg.contains("Exhaust") && msg.contains("86"), "{msg}");
+        // Turning again ends it.
+        sample(&mut st, 86.0, 1500);
+        assert!(rules(&mut st).is_empty());
+        // Cool, it may rest.
+        sample(&mut st, 60.0, 0);
+        assert!(st.monitor.series[&a].fan_stopped.is_none());
+        // With the temperature rule off for the node, no fan alert either.
+        sample(&mut st, 85.0, 0);
+        back(&mut st);
+        st.monitor.policy.temp_c = None;
+        assert!(rules(&mut st).is_empty());
+        st.monitor.policy.temp_c = Some(90);
+        assert_eq!(rules(&mut st), ["fan"]);
+    }
+
+    #[test]
     fn live_logs_follow_a_running_task() {
         let mut st = state();
         let (a, key, mut rx) = join_keyed(&mut st, "a", 1);

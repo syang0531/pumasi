@@ -26,10 +26,13 @@
 //! reach public addresses only. Timeouts and cancellation kill the VMM
 //! process. See `pumasi_guest` for the disk protocol.
 
+pub mod ctl;
 pub mod ext4;
 pub mod net;
+pub mod ping;
 pub mod pool;
 pub mod setup;
+pub mod snap;
 #[cfg(target_os = "linux")]
 pub mod tap;
 pub mod tee;
@@ -370,6 +373,8 @@ pub struct MicrovmExecutor {
     tee_vmm: Option<Vmm>,
     /// Guests booted ahead of time (1.14).
     pool: Arc<WarmPool>,
+    /// Saved booted guests, restored instead of booting (1.24).
+    snaps: Option<Arc<snap::Snapshots>>,
 }
 
 /// A VMM process that was started, and what keeps it from outliving the
@@ -410,6 +415,8 @@ struct Launched {
     /// Firecracker's TAP device, removed with the VM (1.18).
     #[cfg(target_os = "linux")]
     tap: Option<tap::Tap>,
+    /// A warm guest's control socket, removed with the VM (1.24).
+    _sock: Option<ctl::SockFile>,
 }
 
 /// Why a warm guest did not take a task.
@@ -720,6 +727,7 @@ impl MicrovmExecutor {
             tee,
             tee_vmm,
             pool: WarmPool::new(config.warm.clone(), pool::machine_mem_mib()),
+            snaps: None,
         };
         // WHPX is not equally good everywhere: nested under Hyper-V (cloud
         // Windows machines, CI runners) QEMU's virtio disks can break under
@@ -757,6 +765,31 @@ impl MicrovmExecutor {
         }
         if exec.pool.config.max > 0 {
             pool::spawn_tidier(&exec.pool);
+            // Snapshots for first tasks (1.24): Firecracker on Linux, and
+            // QEMU there without KVM. With KVM, QEMU boots its guest as
+            // fast as it loads a saved one (CI measured 253 ms against
+            // 255), so a snapshot would only take disk.
+            let worth_it = match exec.vmm.backend {
+                Backend::Firecracker => true,
+                Backend::Qemu => !exec.vmm.accelerated,
+                _ => false,
+            };
+            if cfg!(target_os = "linux") && worth_it && exec.pool.config.snapshots {
+                let sizes = snap::DiskSizes {
+                    scratch: ext4::rounded_size(
+                        SCRATCH_BYTES + MAX_STORE_OUTPUT_BYTES + POOL_INPUT_BYTES,
+                    ),
+                    control: ControlLayout::DATA_AT + POOL_INPUT_BYTES,
+                    output: pool_output_bytes().max(OUTPUT_DISK_BYTES).div_ceil(4096) * 4096,
+                };
+                exec.snaps = snap::Snapshots::open(
+                    &config.dir,
+                    &exec.kernel,
+                    &exec.initrd,
+                    &exec.vmm.bin,
+                    sizes,
+                );
+            }
         }
         let vmm = &exec.vmm;
         info!(
@@ -766,6 +799,7 @@ impl MicrovmExecutor {
             accelerated = vmm.accelerated,
             network = exec.net_vmm.is_some(),
             gpu_passthrough = exec.gpu.is_some(),
+            snapshots = exec.snaps.is_some(),
             "microvm executor enabled"
         );
         if !vmm.accelerated && !whpx && accel_override.is_none() {
@@ -822,6 +856,8 @@ impl MicrovmExecutor {
             tap: None,
             pci: vec![],
             tee: None,
+            ctl: None,
+            restore: None,
         };
         let deadline = Instant::now() + PROBE_TIMEOUT;
         let status = match self
@@ -868,6 +904,16 @@ impl MicrovmExecutor {
     /// Whether microVMs here can have a network device (`network = true`).
     pub fn network_capable(&self) -> bool {
         self.net_vmm.is_some()
+    }
+
+    /// Whether every warm guest gets a network card (1.24): when the main
+    /// VMM gives VMs one itself, so a guest serves tasks with and without
+    /// a network alike. Firecracker's cards are TAP devices, made only
+    /// for the network tasks' guests (and its snapshots have none).
+    fn cards_always(&self) -> bool {
+        self.net_vmm
+            .as_ref()
+            .is_some_and(|n| n.backend == self.vmm.backend && n.backend != Backend::Firecracker)
     }
 
     /// Whether GPUs can be passed through to microVMs here.
@@ -1029,13 +1075,19 @@ impl MicrovmExecutor {
             digest: image.digest.clone(),
             vcpus,
             mem_mib,
+            net: net_vmm.is_some() || self.cards_always(),
         };
-        // Warm guests have no network card and no GPU, and their disks
-        // hold a bounded input.
+        // Warm guests have no GPU, and their disks hold a bounded input.
+        // Since 1.24 they may have a network card.
         let input_bytes = input_estimate(&run_spec, input, shared_files, &staged, &checkpoint);
-        let warm_fits = gpu.is_none() && net_vmm.is_none() && input_bytes <= POOL_INPUT_BYTES;
+        let warm_fits = gpu.is_none() && input_bytes <= POOL_INPUT_BYTES;
         let warm = if warm_fits && self.pool.enabled() {
-            let w = self.pool.take_or_wait(&key, pool::READY_TIMEOUT).await;
+            let mut w = self.pool.take_or_wait(&key, pool::READY_TIMEOUT).await;
+            // None warm: a guest from a snapshot is still quicker than a
+            // boot (1.24).
+            if w.is_none() {
+                w = self.restore_now(&key, &image.rootfs).await;
+            }
             // The next task of this image finds a guest booted.
             self.refill(key.clone(), image.rootfs.clone());
             w
@@ -1054,6 +1106,7 @@ impl MicrovmExecutor {
                     &staged,
                     &checkpoint,
                     cancel,
+                    spec.network.then(|| io.net.clone().unwrap_or_default()),
                 )
                 .await
             {
@@ -1097,6 +1150,7 @@ impl MicrovmExecutor {
             gateway,
             #[cfg(target_os = "linux")]
             tap,
+            _sock,
         } = launched;
         let dir = scratch.path().to_path_buf();
         let deadline = run_start + Duration::from_millis(limits.timeout_ms);
@@ -1125,7 +1179,7 @@ impl MicrovmExecutor {
                 stop,
             )
             .await;
-        if let Some(gw) = gateway {
+        if let Some(gw) = gateway.filter(|g| g.is_open()) {
             io.net_usage.set(gw.usage());
         }
         #[cfg(target_os = "linux")]
@@ -1324,6 +1378,8 @@ impl MicrovmExecutor {
             tap: None,
             pci: vec![],
             tee: None,
+            ctl: None,
+            restore: None,
         };
         if let Some(c) = &control {
             vm.disks.push(Disk {
@@ -1357,6 +1413,7 @@ impl MicrovmExecutor {
             gateway,
             #[cfg(target_os = "linux")]
             tap,
+            _sock: None,
         })
     }
 
@@ -1368,26 +1425,259 @@ impl MicrovmExecutor {
         }
         let me = self.clone();
         tokio::spawn(async move {
-            match me.boot_warm(&key, &rootfs).await {
-                Ok(vm) => {
-                    debug!(digest = %key.digest, vcpus = key.vcpus, mem_mib = key.mem_mib, "warm microVM booting");
-                    me.pool.booted(vm);
-                }
+            let vm = match me.boot_warm(&key, &rootfs).await {
+                Ok(vm) => vm,
                 Err(e) => {
                     warn!(digest = %key.digest, "could not boot a warm microVM: {e:#}");
+                    me.pool.boot_failed(&key);
+                    return;
+                }
+            };
+            debug!(digest = %key.digest, vcpus = key.vcpus, mem_mib = key.mem_mib, "warm microVM booting");
+            match me.settle(vm, true).await {
+                Ok(vm) => me.pool.booted(vm),
+                Err(e) => {
+                    warn!(digest = %key.digest, "a warm microVM did not get ready: {e:#}");
                     me.pool.boot_failed(&key);
                 }
             }
         });
     }
 
+    /// A guest restored from a snapshot for a task right now, when there
+    /// is a snapshot for its size (1.24).
+    async fn restore_now(&self, key: &PoolKey, rootfs: &Path) -> Option<WarmVm> {
+        let vmm = if key.net {
+            self.net_vmm.as_ref()?
+        } else {
+            &self.vmm
+        };
+        let sk = self.snap_key(key, vmm)?;
+        self.snaps.as_ref()?.ready(&sk)?;
+        let start = Instant::now();
+        let vm = match self.boot_warm(key, rootfs).await {
+            Ok(vm) if vm.restored => vm,
+            // It booted after all: no quicker than booting for the task.
+            Ok(_) => return None,
+            Err(e) => {
+                debug!("no guest from a snapshot: {e:#}");
+                return None;
+            }
+        };
+        match self.settle(vm, false).await {
+            Ok(vm) => {
+                debug!(
+                    ms = start.elapsed().as_millis() as u64,
+                    "a microVM restored from a snapshot for the task"
+                );
+                Some(vm)
+            }
+            Err(e) => {
+                if let Some(snaps) = &self.snaps {
+                    snaps.discard(&sk);
+                    snaps.break_with(format!("a restored snapshot did not get ready: {e:#}"));
+                }
+                None
+            }
+        }
+    }
+
+    /// Waits for a warm guest to be ready, then (with `balloon`) lets its
+    /// balloon take back all but [`pool::IDLE_MIB`] of its memory, unless
+    /// a task is already waiting for it (1.24).
+    async fn settle(&self, mut vm: WarmVm, balloon: bool) -> Result<WarmVm> {
+        let console = console_path(&vm.vmm, vm.dir.path());
+        let mut seen = 0u64;
+        loop {
+            if pool::console_has(&console, pumasi_guest::POOL_READY_LINE, &mut seen) {
+                break;
+            }
+            if !matches!(vm.running.child.try_wait(), Ok(None)) {
+                bail!(
+                    "it stopped before it was ready; console:\n{}",
+                    console_tail(vm.dir.path())
+                );
+            }
+            if vm.spawned.elapsed() > pool::READY_TIMEOUT {
+                bail!(
+                    "not ready within {} s; console:\n{}",
+                    pool::READY_TIMEOUT.as_secs(),
+                    console_tail(vm.dir.path())
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if let Some(ctl) = &vm.ctl
+            && balloon
+            && vm.key.mem_mib > pool::IDLE_MIB + 32
+            && !self.pool.awaited(&vm.key)
+        {
+            match ctl.set_guest_memory(pool::IDLE_MIB, vm.key.mem_mib).await {
+                Ok(()) => vm.ballooned = true,
+                Err(e) => debug!("the warm microVM's balloon did not inflate: {e:#}"),
+            }
+        }
+        Ok(vm)
+    }
+
     /// Starts a guest in pool mode: the image, an empty writable layer, an
     /// output disk and the control disk the task will come on, all sized
-    /// for the largest task.
+    /// for the largest task. Restored from a snapshot where there is one
+    /// for its size (1.24); otherwise booted, and a snapshot made for the
+    /// next time.
     async fn boot_warm(&self, key: &PoolKey, rootfs: &Path) -> Result<WarmVm> {
+        // A card on a gateway that stays closed until the task (1.24).
+        let vmm = if key.net {
+            self.net_vmm
+                .clone()
+                .context("no VMM here gives microVMs a network card")?
+        } else {
+            self.vmm.clone()
+        };
+        let snap_key = self.snap_key(key, &vmm);
+        let saved = match (&snap_key, &self.snaps) {
+            (Some(sk), Some(snaps)) => {
+                let fits = {
+                    let rootfs = rootfs.to_path_buf();
+                    tokio::task::spawn_blocking(move || snap::fit_image(&rootfs))
+                        .await
+                        .map_err(anyhow::Error::from)
+                        .and_then(|r| r)
+                };
+                match fits {
+                    Ok(true) => snaps.ready(sk),
+                    Ok(false) => None,
+                    Err(e) => {
+                        debug!("the image does not fit a snapshot: {e:#}");
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+        if let Some(saved) = saved {
+            match self.spawn_warm(key, rootfs, &vmm, Some(&saved)).await {
+                Ok(vm) => return Ok(vm),
+                Err(e) => {
+                    if let Some(snaps) = &self.snaps {
+                        snaps.discard(&saved.key);
+                        snaps.break_with(format!("a snapshot did not restore: {e:#}"));
+                    }
+                }
+            }
+        } else if let Some(sk) = snap_key {
+            self.make_snapshot(sk, vmm.clone());
+        }
+        self.spawn_warm(key, rootfs, &vmm, None).await
+    }
+
+    /// The snapshot a warm guest of `key` on `vmm` can come from: Linux
+    /// with Firecracker or QEMU; Firecracker's network cards are TAP
+    /// devices a snapshot cannot take along.
+    fn snap_key(&self, key: &PoolKey, vmm: &Vmm) -> Option<snap::SnapKey> {
+        let snaps = self.snaps.as_ref()?;
+        if snaps.broken()
+            || vmm.backend == Backend::Vz
+            || (vmm.backend == Backend::Firecracker && key.net)
+        {
+            return None;
+        }
+        Some(snap::SnapKey {
+            backend: vmm.backend,
+            vcpus: key.vcpus,
+            mem_mib: key.mem_mib,
+            net: key.net,
+        })
+    }
+
+    /// Boots a guest in snap mode with the placeholder disks and saves it,
+    /// in the background, unless that snapshot is made or being made.
+    fn make_snapshot(&self, sk: snap::SnapKey, vmm: Vmm) {
+        let Some(snaps) = self.snaps.clone() else {
+            return;
+        };
+        if !snaps.start(&sk) {
+            return;
+        }
+        let me = self.clone();
+        tokio::spawn(async move {
+            match me.save_snapshot(&snaps, &sk, &vmm).await {
+                Ok(()) => {
+                    debug!(snapshot = ?sk, "microVM snapshot ready");
+                    snaps.made(&sk);
+                }
+                Err(e) => snaps.failed(&sk, &format!("{e:#}")),
+            }
+        });
+    }
+
+    async fn save_snapshot(
+        &self,
+        snaps: &snap::Snapshots,
+        sk: &snap::SnapKey,
+        vmm: &Vmm,
+    ) -> Result<()> {
+        let p = snaps.placeholders()?;
+        let work = snaps.work_dir(sk)?;
+        let run = TempDir::new_in(&self.run_dir, "snap")?;
+        let gateway = match sk.net {
+            true => Some(net::Gateway::start_closed().await?),
+            false => None,
+        };
+        let sock = ctl::sock_path(run.path(), "snap");
+        let _sock = ctl::SockFile(sock.clone());
+        let disk = |path: &Path, read_only: bool| Disk {
+            path: path.to_path_buf(),
+            read_only,
+        };
+        let vm = VmSpec {
+            kernel: self.kernel.clone(),
+            initrd: self.initrd.clone(),
+            mode: "snap",
+            disks: vec![
+                disk(&p.image, true),
+                disk(&p.scratch, false),
+                disk(&p.control, false),
+                disk(&p.output, false),
+            ],
+            vcpus: sk.vcpus,
+            mem_mib: sk.mem_mib,
+            net: gateway.as_ref().map(|g| g.addr),
+            tap: None,
+            pci: vec![],
+            tee: None,
+            ctl: Some(sock.clone()),
+            restore: None,
+        };
+        let mut running = spawn_vm(vmm, &vm, run.path())?;
+        let saved = snap::save(
+            vmm.backend,
+            &sock,
+            &console_path(vmm, run.path()),
+            &work,
+            &mut running.child,
+        )
+        .await;
+        let _ = running.child.kill().await;
+        if let Err(e) = saved {
+            let _ = std::fs::remove_dir_all(&work);
+            return Err(e.context(format!("console:\n{}", console_tail(run.path()))));
+        }
+        snaps.keep(sk, &work)
+    }
+
+    /// Starts one warm guest, from `saved` or by booting.
+    async fn spawn_warm(
+        &self,
+        key: &PoolKey,
+        rootfs: &Path,
+        vmm: &Vmm,
+        saved: Option<&snap::Saved>,
+    ) -> Result<WarmVm> {
         let dir = TempDir::new_in(&self.run_dir, "warm")?;
         let path = dir.path().to_path_buf();
         let idle = self.pool.config.idle.as_secs() + 60;
+        let restoring = saved.is_some();
         let (scratch, output, control) = tokio::task::spawn_blocking(move || -> Result<_> {
             let scratch = path.join("scratch.ext4");
             ext4::mkfs(
@@ -1399,20 +1689,43 @@ impl MicrovmExecutor {
             make_output_disk(&output, pool_output_bytes())?;
             let control = path.join("control.img");
             make_control_disk(&control, idle, POOL_INPUT_BYTES)?;
+            // A restored guest wakes up to this (1.24).
+            if restoring {
+                write_at(&control, ControlLayout::WAKE_AT, &snap::wake())?;
+            }
             Ok((scratch, output, control))
         })
         .await??;
+        let gateway = match key.net {
+            true => Some(net::Gateway::start_closed().await?),
+            false => None,
+        };
+        #[cfg(target_os = "linux")]
+        let tap = match (&gateway, vmm.backend) {
+            (Some(gw), Backend::Firecracker) => {
+                let t = tap::Tap::create().context("make a TAP device for the VM's network")?;
+                t.bridge(gw.addr)?;
+                Some(t)
+            }
+            _ => None,
+        };
+        // A monitor for its balloon (1.24); vz reads a file instead.
+        let sock =
+            (cfg!(unix) && vmm.backend != Backend::Vz).then(|| ctl::sock_path(dir.path(), "ctl"));
+        let ctl = (cfg!(unix))
+            .then(|| ctl::VmCtl::new(vmm.backend, dir.path(), sock.clone().unwrap_or_default()));
         let vm = VmSpec {
             kernel: self.kernel.clone(),
             initrd: self.initrd.clone(),
-            mode: "pool",
+            // A restored guest's command line is the saved one's.
+            mode: if restoring { "snap" } else { "pool" },
             disks: vec![
                 Disk {
                     path: rootfs.to_path_buf(),
                     read_only: true,
                 },
                 Disk {
-                    path: scratch,
+                    path: scratch.clone(),
                     read_only: false,
                 },
                 Disk {
@@ -1426,23 +1739,48 @@ impl MicrovmExecutor {
             ],
             vcpus: key.vcpus,
             mem_mib: key.mem_mib,
-            net: None,
+            net: gateway.as_ref().map(|g| g.addr),
+            #[cfg(target_os = "linux")]
+            tap: tap.as_ref().map(|t| t.name.clone()),
+            #[cfg(not(target_os = "linux"))]
             tap: None,
             pci: vec![],
             tee: None,
+            ctl: ctl.as_ref().map(|_| sock.clone().unwrap_or_default()),
+            restore: saved.map(|s| s.state.clone()),
         };
-        let running = spawn_vm(&self.vmm, &vm, dir.path())?;
+        let mut running = spawn_vm(vmm, &vm, dir.path())?;
         if let Some(pid) = running.child.id() {
             let _ = std::fs::write(dir.path().join(pool::PID_FILE), pid.to_string());
         }
+        let sock = sock.map(ctl::SockFile);
+        if let Some(saved) = saved {
+            let api = sock.as_ref().context("no control socket")?;
+            let disks: Vec<&Path> = vm.disks.iter().map(|d| d.path.as_path()).collect();
+            let loaded = match vmm.backend {
+                Backend::Firecracker => snap::load_firecracker(&api.0, saved, &disks).await,
+                _ => snap::resume_qemu(&api.0).await,
+            };
+            if let Err(e) = loaded {
+                let _ = running.child.kill().await;
+                return Err(e.context(format!("console:\n{}", console_tail(dir.path()))));
+            }
+        }
         Ok(WarmVm {
             key: key.clone(),
-            vmm: self.vmm.clone(),
+            vmm: vmm.clone(),
             running,
             dir,
             control,
             output,
             spawned: Instant::now(),
+            ctl,
+            ballooned: false,
+            restored: restoring,
+            sock,
+            gateway,
+            #[cfg(target_os = "linux")]
+            tap,
         })
     }
 
@@ -1459,8 +1797,31 @@ impl MicrovmExecutor {
         staged: &[(String, PathBuf, u64)],
         checkpoint: &[(String, PathBuf, u64)],
         cancel: &AtomicBool,
+        net: Option<pumasi_proto::vmnet::NetSpec>,
     ) -> std::result::Result<Launched, HandOver> {
         let console = console_path(&w.vmm, w.dir.path());
+        // A network task opens the guest's gateway with its allow list,
+        // and the guest brings its card up from the task's spec (1.24).
+        let mut run_spec = run_spec.clone();
+        if let Some(net) = net {
+            let gw = w.gateway.as_ref().ok_or_else(|| {
+                HandOver::Failed(anyhow::anyhow!("the warm microVM has no network card"))
+            })?;
+            gw.open(net);
+            run_spec.network = Some(gw.guest_net());
+        }
+        let run_spec = &run_spec;
+        // The task gets all of the guest's memory back (1.24).
+        if w.ballooned
+            && let Some(ctl) = &w.ctl
+        {
+            if let Err(e) = ctl.set_guest_memory(w.key.mem_mib, w.key.mem_mib).await {
+                return Err(HandOver::Failed(
+                    e.context("give the guest its memory back"),
+                ));
+            }
+            w.ballooned = false;
+        }
         let mut seen = 0u64;
         loop {
             if pool::console_has(&console, pumasi_guest::POOL_READY_LINE, &mut seen) {
@@ -1535,9 +1896,10 @@ impl MicrovmExecutor {
             control: Some(w.control),
             start: run_start,
             warm: true,
-            gateway: None,
+            gateway: w.gateway,
             #[cfg(target_os = "linux")]
-            tap: None,
+            tap: w.tap,
+            _sock: w.sock,
         })
     }
 
@@ -1634,6 +1996,8 @@ impl MicrovmExecutor {
             tap: None,
             pci: vec![],
             tee: tee_vm,
+            ctl: None,
+            restore: None,
         };
         // Passes the guest's evidence on, and the answer back.
         let watcher = {
@@ -1976,6 +2340,8 @@ impl MicrovmExecutor {
             tap: None,
             pci: vec![],
             tee: None,
+            ctl: None,
+            restore: None,
         };
         let deadline = Instant::now() + BUILD_TIMEOUT;
         let status = match self.boot(&vm, work.path(), Some(deadline), cancel).await? {
@@ -2383,6 +2749,179 @@ mod tests {
             .await
             .unwrap();
         exec.probe().await.unwrap();
+    }
+
+    /// An executor on the VM directory in `PUMASI_TEST_VM_DIR` (and the
+    /// backend in `PUMASI_TEST_VM_BACKEND`), with the test image pulled.
+    async fn test_exec(label: &str) -> Option<(MicrovmExecutor, ImageEntry)> {
+        let Some(dir) = std::env::var_os("PUMASI_TEST_VM_DIR") else {
+            eprintln!("skipping: PUMASI_TEST_VM_DIR is not set");
+            return None;
+        };
+        let config = MicrovmConfig {
+            dir: dir.into(),
+            backend: std::env::var("PUMASI_TEST_VM_BACKEND")
+                .ok()
+                .map(|b| b.parse().unwrap()),
+            ..Default::default()
+        };
+        let exec = MicrovmExecutor::detect(&config, label).await.unwrap();
+        let image = std::env::var("PUMASI_TEST_VM_IMAGE").unwrap_or_else(|_| "busybox:1.36".into());
+        let image = exec
+            .ensure_image(&image, &AtomicBool::new(false))
+            .await
+            .unwrap();
+        Some((exec, image))
+    }
+
+    /// The release gate's balloon (1.24): an idle warm guest gives all but
+    /// [`pool::IDLE_MIB`] of its memory back. Needs a VM directory.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn vm_an_idle_warm_guest_gives_its_memory_back() {
+        let Some((exec, image)) = test_exec("balloon").await else {
+            return;
+        };
+        let key = PoolKey {
+            digest: image.digest.clone(),
+            vcpus: 1,
+            mem_mib: 512,
+            net: false,
+        };
+        let vm = exec.boot_warm(&key, &image.rootfs).await.unwrap();
+        let vm = exec.settle(vm, true).await.unwrap();
+        let ctl = vm.ctl.clone().expect("a control channel");
+        assert!(vm.ballooned, "the balloon was asked to inflate");
+        let mut held = None;
+        for _ in 0..300 {
+            held = ctl.balloon_mib(key.mem_mib).await.unwrap();
+            if held.is_none_or(|h| h + pool::IDLE_MIB + 16 >= key.mem_mib) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        eprintln!("the balloon holds {held:?} MiB of {}", key.mem_mib);
+        if let Some(h) = held {
+            assert!(
+                h + pool::IDLE_MIB + 16 >= key.mem_mib,
+                "the balloon holds {h} MiB of {}",
+                key.mem_mib
+            );
+        }
+        // And gives it all back for a task.
+        ctl.set_guest_memory(key.mem_mib, key.mem_mib)
+            .await
+            .unwrap();
+        for _ in 0..300 {
+            if ctl
+                .balloon_mib(key.mem_mib)
+                .await
+                .unwrap()
+                .is_none_or(|h| h < 16)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the balloon did not deflate");
+    }
+
+    /// The release gate's snapshot (1.24): a guest restored from a
+    /// snapshot is ready well before a booted one, and a task's first run
+    /// on it sees the host's time, not the time it was saved at. Needs a
+    /// VM directory.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn vm_a_snapshot_restores_faster_than_a_boot() {
+        let Some((exec, image)) = test_exec("snap").await else {
+            return;
+        };
+        let Some(snaps) = exec.snaps.clone() else {
+            eprintln!("skipping: no snapshots here (vz, or QEMU with KVM)");
+            return;
+        };
+        // A 128 MiB task's size, so the run below finds the snapshot.
+        let key = PoolKey {
+            digest: image.digest.clone(),
+            vcpus: 1,
+            mem_mib: 128 + VM_OVERHEAD_MIB,
+            net: exec.cards_always(),
+        };
+        let vmm = if key.net {
+            exec.net_vmm.clone().unwrap()
+        } else {
+            exec.vmm.clone()
+        };
+        let sk = exec.snap_key(&key, &vmm).expect("a snapshot key");
+        snaps.discard(&sk);
+
+        let t = Instant::now();
+        let cold = exec
+            .spawn_warm(&key, &image.rootfs, &vmm, None)
+            .await
+            .unwrap();
+        let cold = exec.settle(cold, false).await.unwrap();
+        let cold_ms = t.elapsed().as_millis();
+        drop(cold);
+
+        assert!(snaps.start(&sk));
+        exec.save_snapshot(&snaps, &sk, &vmm).await.unwrap();
+        snaps.made(&sk);
+        let saved = snaps.ready(&sk).expect("the snapshot is kept");
+        assert!(snap::fit_image(&image.rootfs).unwrap());
+        // Saved before the restore, by more than the test's slack.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+
+        let t = Instant::now();
+        let vm = exec
+            .spawn_warm(&key, &image.rootfs, &vmm, Some(&saved))
+            .await
+            .unwrap();
+        let vm = exec.settle(vm, false).await.unwrap();
+        let restored_ms = t.elapsed().as_millis();
+        eprintln!("ready after a boot: {cold_ms} ms; from the snapshot: {restored_ms} ms");
+        assert!(vm.restored);
+        assert!(
+            restored_ms < cold_ms,
+            "a restore ({restored_ms} ms) should beat a boot ({cold_ms} ms)"
+        );
+        drop(vm);
+
+        // A task, which finds no warm guest and gets one from the
+        // snapshot: its clock is the host's.
+        let spec = DockerSpec {
+            image: std::env::var("PUMASI_TEST_VM_IMAGE").unwrap_or_else(|_| "busybox:1.36".into()),
+            command: vec!["sh".into(), "-c".into(), "date +%s".into()],
+            ..Default::default()
+        };
+        let limits = Limits {
+            memory_bytes: 128 << 20,
+            timeout_ms: 120_000,
+            cpu_millis: Some(1000),
+            ..Default::default()
+        };
+        let task = TaskRef {
+            job: pumasi_proto::job::JobId(1),
+            index: 0,
+            attempt: 0,
+            check: false,
+        };
+        let r = exec
+            .run(
+                task,
+                &spec,
+                &TaskInput::default(),
+                &[],
+                &limits,
+                Arc::default(),
+            )
+            .await;
+        // The outcome only: a run's result is not for logs.
+        assert_eq!(r.outcome, Outcome::Exited(0));
+        let guest: u64 = String::from_utf8_lossy(&r.stdout).trim().parse().unwrap();
+        let host = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!(host.abs_diff(guest) <= 2, "guest {guest}, host {host}");
     }
 
     #[test]

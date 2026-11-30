@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
 /// Which VMM boots the VMs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Backend {
     /// Firecracker (Linux with KVM). The default where it is installed.
     Firecracker,
@@ -75,6 +75,14 @@ pub struct VmSpec {
     /// memory encrypted, the kernel, initramfs and command line measured
     /// by the firmware (phase 16).
     pub tee: Option<TeeVm>,
+    /// A control socket at this path (QEMU's QMP, Firecracker's API) and a
+    /// balloon device the agent can shrink the guest with (1.24). vz takes
+    /// its balloon target from a file in the VM directory instead.
+    pub ctl: Option<PathBuf>,
+    /// Start from a saved VM instead of booting (1.24): QEMU loads this
+    /// state file (`-incoming`); Firecracker starts with only its API
+    /// socket, and the agent loads the snapshot through it.
+    pub restore: Option<PathBuf>,
 }
 
 /// A SEV-SNP or TDX guest's firmware and settings.
@@ -184,7 +192,14 @@ impl Vmm {
             cpus: spec.vcpus,
             mem_mib: spec.mem_mib,
             net: spec.net,
+            balloon: spec
+                .ctl
+                .is_some()
+                .then(|| dir.join(super::vz::BALLOON_FILE)),
         };
+        if spec.restore.is_some() {
+            bail!("vz cannot restore a saved VM before macOS 14");
+        }
         let path = dir.join("vz.json");
         std::fs::write(&path, serde_json::to_vec_pretty(&config)?)
             .with_context(|| format!("write {}", path.display()))?;
@@ -220,6 +235,12 @@ impl Vmm {
             host_dev_name: String,
         }
         #[derive(Serialize)]
+        struct Balloon {
+            amount_mib: u64,
+            deflate_on_oom: bool,
+            stats_polling_interval_s: u32,
+        }
+        #[derive(Serialize)]
         struct Config {
             #[serde(rename = "boot-source")]
             boot_source: BootSource,
@@ -228,6 +249,20 @@ impl Vmm {
             machine: Machine,
             #[serde(rename = "network-interfaces", skip_serializing_if = "Vec::is_empty")]
             net: Vec<NetIface>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            balloon: Option<Balloon>,
+        }
+        // A restored snapshot gets its devices from the snapshot: only
+        // the API socket, through which the agent loads it.
+        if spec.restore.is_some() {
+            let sock = spec
+                .ctl
+                .as_ref()
+                .context("restoring a Firecracker snapshot needs its API socket")?;
+            let _ = std::fs::remove_file(sock);
+            let mut cmd = tokio::process::Command::new(&self.bin);
+            cmd.arg("--api-sock").arg(sock).args(["--level", "Warning"]);
+            return Ok(cmd);
         }
         let mut args = vec!["console=ttyS0", "reboot=k", "panic=1"];
         if cfg!(target_arch = "x86_64") {
@@ -264,13 +299,27 @@ impl Vmm {
                     host_dev_name: t.clone(),
                 })
                 .collect(),
+            // The balloon's statistics say how much it holds.
+            balloon: spec.ctl.as_ref().map(|_| Balloon {
+                amount_mib: 0,
+                deflate_on_oom: true,
+                stats_polling_interval_s: 1,
+            }),
         };
         let path = dir.join("firecracker.json");
         std::fs::write(&path, serde_json::to_vec_pretty(&config)?)
             .with_context(|| format!("write {}", path.display()))?;
         let mut cmd = tokio::process::Command::new(&self.bin);
-        cmd.arg("--no-api")
-            .arg("--config-file")
+        match &spec.ctl {
+            Some(sock) => {
+                let _ = std::fs::remove_file(sock);
+                cmd.arg("--api-sock").arg(sock);
+            }
+            None => {
+                cmd.arg("--no-api");
+            }
+        }
+        cmd.arg("--config-file")
             .arg(&path)
             .args(["--level", "Warning"]);
         Ok(cmd)
@@ -423,6 +472,20 @@ impl Vmm {
         }
         for addr in &spec.pci {
             cmd.arg("-device").arg(format!("vfio-pci,host={addr}"));
+        }
+        // The monitor and a balloon (1.24), and a saved VM to start from.
+        if let Some(sock) = &spec.ctl {
+            let sock = sock.display().to_string().replace(',', ",,");
+            cmd.arg("-qmp")
+                .arg(format!("unix:{sock},server=on,wait=off"))
+                .arg("-device")
+                .arg(format!("virtio-balloon-{transport},deflate-on-oom=on"));
+        }
+        if let Some(state) = &spec.restore {
+            cmd.arg("-incoming").arg(format!(
+                "file:{}",
+                state.display().to_string().replace(',', ",,")
+            ));
         }
         // More QEMU arguments, for trying settings on a new machine.
         if let Ok(extra) = std::env::var("PUMASI_QEMU_ARGS") {
@@ -595,6 +658,8 @@ mod tests {
             tap: None,
             pci: vec![],
             tee: None,
+            ctl: None,
+            restore: None,
         };
         let args = |spec: &VmSpec| -> String {
             let cmd = vmm.command(spec, Path::new("/tmp")).unwrap();
@@ -642,6 +707,51 @@ mod tests {
             ..vmm.clone()
         };
         assert!(fc.command(&net, Path::new("/tmp")).is_err());
+
+        // A warm guest's monitor and balloon, and a restore (1.24).
+        let warm = VmSpec {
+            ctl: Some("/s/q.sock".into()),
+            restore: Some("/snap/state".into()),
+            ..spec.clone()
+        };
+        let joined = args(&warm);
+        assert!(
+            joined.contains("-qmp unix:/s/q.sock,server=on,wait=off"),
+            "{joined}"
+        );
+        assert!(joined.contains("-device virtio-balloon-device,deflate-on-oom=on"));
+        assert!(joined.ends_with("-incoming file:/snap/state"), "{joined}");
+        assert!(!args(&spec).contains("-qmp"));
+
+        // Firecracker: the API socket instead of `--no-api`, a balloon in
+        // the config, and only the socket for a restore.
+        let dir = crate::tempdir::TempDir::new("fc-cmd").unwrap();
+        let fc_args = |s: &VmSpec| -> Vec<String> {
+            fc.command(s, dir.path())
+                .unwrap()
+                .as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+        let warm = VmSpec {
+            ctl: Some(dir.path().join("fc.sock")),
+            ..spec.clone()
+        };
+        let a = fc_args(&warm);
+        assert_eq!(a[0], "--api-sock");
+        let config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("firecracker.json")).unwrap())
+                .unwrap();
+        assert_eq!(config["balloon"]["deflate_on_oom"], true);
+        assert_eq!(fc_args(&spec)[0], "--no-api");
+        let restore = VmSpec {
+            restore: Some("/snap/vmstate".into()),
+            ..warm
+        };
+        let a = fc_args(&restore);
+        assert_eq!(a.len(), 4, "{a:?}");
+        assert!(!a.contains(&"--config-file".to_string()));
     }
 
     #[test]
@@ -666,6 +776,8 @@ mod tests {
             tap: None,
             pci: vec![],
             tee: None,
+            ctl: None,
+            restore: None,
         };
         let line = |host: Host| -> String {
             vmm.qemu(&spec, Path::new("/run/a,b"), host)
@@ -753,6 +865,8 @@ mod tests {
             tap: None,
             pci: vec![],
             tee: None,
+            ctl: None,
+            restore: None,
         };
         let cmd = vmm.command(&spec, dir.path()).unwrap();
         let args: Vec<String> = cmd

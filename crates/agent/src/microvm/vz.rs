@@ -36,6 +36,9 @@ use serde::{Deserialize, Serialize};
 pub const RUN_ARG: &str = "__vz-run";
 /// The signed copy of the agent binary in the VM directory.
 pub const HELPER_FILE: &str = "pumasi-vz";
+/// In a VM's directory: the guest memory, in MiB, its balloon should leave
+/// it (1.24). The helper reads it while the VM runs.
+pub const BALLOON_FILE: &str = "balloon";
 /// Names the binary the helper was copied from.
 const HELPER_MARKER: &str = "pumasi-vz.source";
 const ENTITLEMENTS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -62,6 +65,10 @@ pub struct VzConfig {
     /// when the task asked for a network card.
     #[serde(default)]
     pub net: Option<std::net::SocketAddr>,
+    /// A balloon device, whose target the helper reads from this file
+    /// while the VM runs (1.24).
+    #[serde(default)]
+    pub balloon: Option<PathBuf>,
 }
 
 /// Makes sure `<dir>/pumasi-vz` is a signed copy of this binary, and
@@ -388,6 +395,11 @@ mod imp {
             let _: () = msg_send![&*console, setAttachment: &*attachment];
         }
         let entropy = new(c"VZVirtioEntropyDeviceConfiguration")?;
+        // A balloon the agent sets through a file (1.24), macOS 11.
+        let balloon = match &c.balloon {
+            Some(_) => Some(new(c"VZVirtioTraditionalMemoryBalloonDeviceConfiguration")?),
+            None => None,
+        };
 
         // Network card: frames go over a datagram socket to the gateway.
         // The bridge threads live as long as this process (the VM).
@@ -420,6 +432,10 @@ mod imp {
             if !network.is_empty() {
                 let _: () = msg_send![&*config, setNetworkDevices: &*array(&network)?];
             }
+            if let Some(b) = &balloon {
+                let _: () =
+                    msg_send![&*config, setMemoryBalloonDevices: &*array(std::slice::from_ref(b))?];
+            }
             let mut err: *mut AnyObject = ptr::null_mut();
             let ok: Bool = msg_send![&*config, validateWithError: &mut err];
             if !ok.as_bool() {
@@ -450,9 +466,32 @@ mod imp {
             let _: () = msg_send![&*vm, startWithCompletionHandler: &*handler];
         }
         let begun = Instant::now();
+        let mut balloon_set: Option<u64> = None;
         loop {
             // SAFETY: on the main thread; the default mode constant.
             unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.2, 0) };
+            // The balloon's target, when the agent changed it (1.24).
+            if started.borrow().as_ref().is_some_and(|r| r.is_ok())
+                && let Some(file) = &c.balloon
+                && let Ok(text) = std::fs::read_to_string(file)
+                && let Ok(mib) = text.trim().parse::<u64>()
+                && balloon_set != Some(mib)
+            {
+                balloon_set = Some(mib);
+                let bytes = ((mib << 20).clamp(min_mem, mem) >> 20) << 20;
+                // SAFETY: `-[VZVirtualMachine memoryBalloonDevices]` and the
+                // traditional balloon's target setter (macOS 11), on the
+                // VM's queue (the main thread).
+                unsafe {
+                    let devs: *mut AnyObject = msg_send![&*vm, memoryBalloonDevices];
+                    if !devs.is_null() {
+                        let dev: *mut AnyObject = msg_send![devs, firstObject];
+                        if !dev.is_null() {
+                            let _: () = msg_send![dev, setTargetVirtualMachineMemorySize: bytes];
+                        }
+                    }
+                }
+            }
             match &*started.borrow() {
                 None if begun.elapsed() > Duration::from_secs(60) => {
                     bail!("the VM did not start within 60 s")
@@ -486,6 +525,7 @@ mod tests {
             cpus: 2,
             mem_mib: 352,
             net: Some("127.0.0.1:4567".parse().unwrap()),
+            balloon: None,
         };
         let back: VzConfig = serde_json::from_slice(&serde_json::to_vec(&c).unwrap()).unwrap();
         assert_eq!(back.disks, c.disks);

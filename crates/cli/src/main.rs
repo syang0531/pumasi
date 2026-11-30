@@ -827,8 +827,9 @@ struct VmArgs {
     #[arg(long)]
     vm_backend: Option<Backend>,
     /// MicroVMs kept booted for the next task of an image they ran (0
-    /// turns warm microVMs off). They take at most a quarter of the
-    /// machine's memory and stop on battery power.
+    /// turns warm microVMs off). Idle ones give their memory back to the
+    /// machine (1.24); together they keep 1 GiB or a tenth of the memory
+    /// free, take at most half, and stop on battery power.
     #[arg(long, env = "PUMASI_WARM_VMS", default_value_t = pumasi_agent::microvm::pool::DEFAULT_WARM_VMS)]
     warm_vms: usize,
 }
@@ -5379,6 +5380,13 @@ fn sensors(home: &Path, raw: bool) -> Result<()> {
     let watts = |w: Option<f32>| w.map_or_else(|| "-".to_string(), |w| format!("{w:.1} W"));
     println!("temperature (hottest sensor)  {}", temp(m.temp_c));
     println!("cpu package power             {}", watts(extra.cpu_power_w));
+    for f in sampler.fans() {
+        let range = match (f.min_rpm, f.max_rpm) {
+            (Some(a), Some(b)) => format!("  ({a}-{b} rpm)"),
+            _ => String::new(),
+        };
+        println!("fan {:<26} {} rpm{range}", f.label, f.rpm);
+    }
     for g in &m.gpus {
         let name = gpus
             .iter()
@@ -5401,6 +5409,16 @@ fn sensors(home: &Path, raw: bool) -> Result<()> {
         }
         for r in readings {
             println!("{}", r.line());
+        }
+    } else if raw && cfg!(target_os = "linux") {
+        // The fans' hwmon attributes (1.24), as `grep -r .` prints them.
+        let attrs = pumasi_agent::sensors::hwmon_fans::read(Path::new("/"));
+        let lines = pumasi_agent::sensors::hwmon_fans::lines(&attrs);
+        if lines.is_empty() {
+            println!("no fans in /sys/class/hwmon");
+        }
+        for l in lines {
+            println!("{l}");
         }
     } else if raw {
         let lines = pumasi_agent::sensors::Reader::new().raw();

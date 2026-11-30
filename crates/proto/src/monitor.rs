@@ -488,7 +488,20 @@ pub enum WebhookFormat {
     /// (STARTTLS, required except to a loopback address) or `smtps://`
     /// (TLS from the start, port 465).
     Email,
+    // 1.23 from here.
+    /// A browser's push subscription (Web Push): the push service's
+    /// endpoint with the subscription's keys after `#`,
+    /// `https://fcm.googleapis.com/fcm/send/…#p256dh=…&auth=…`. The
+    /// dashboard adds one when a phone or browser turns notifications on;
+    /// the control plane encrypts each notice for it (RFC 8291) and signs
+    /// the request with its VAPID key (RFC 8292).
+    WebPush,
 }
+
+/// How many webhook formats this build knows: a client sends it with
+/// [`AdminOp::AlertsKnown`](crate::msg::AdminOp), and formats past it come
+/// back as [`WebhookFormat::Json`].
+pub const WEBHOOK_FORMATS: u8 = 7;
 
 impl WebhookFormat {
     /// The format a webhook URL most likely wants.
@@ -497,6 +510,8 @@ impl WebhookFormat {
         let path = url.to_ascii_lowercase();
         if path.starts_with("smtp://") || path.starts_with("smtps://") {
             WebhookFormat::Email
+        } else if PushTarget::parse(url).is_ok() {
+            WebhookFormat::WebPush
         } else if host == "api.telegram.org"
             || path.contains("/sendmessage") && path.contains("/bot")
         {
@@ -526,6 +541,7 @@ impl fmt::Display for WebhookFormat {
             WebhookFormat::Telegram => "telegram",
             WebhookFormat::Ntfy => "ntfy",
             WebhookFormat::Email => "email",
+            WebhookFormat::WebPush => "webpush",
         })
     }
 }
@@ -535,8 +551,21 @@ impl WebhookFormat {
     pub fn is_new(self) -> bool {
         matches!(
             self,
-            WebhookFormat::Telegram | WebhookFormat::Ntfy | WebhookFormat::Email
+            WebhookFormat::Telegram
+                | WebhookFormat::Ntfy
+                | WebhookFormat::Email
+                | WebhookFormat::WebPush
         )
+    }
+
+    /// The format as a client that knows the first `known` formats sees
+    /// it: one it does not know shows as JSON (1.23).
+    pub fn shown_to(self, known: u8) -> Self {
+        if (self as u8) < known {
+            self
+        } else {
+            WebhookFormat::Json
+        }
     }
 }
 
@@ -550,8 +579,9 @@ impl FromStr for WebhookFormat {
             "telegram" => WebhookFormat::Telegram,
             "ntfy" => WebhookFormat::Ntfy,
             "email" | "smtp" => WebhookFormat::Email,
+            "webpush" | "web-push" | "push" => WebhookFormat::WebPush,
             other => bail!(
-                "unknown webhook format {other:?} (slack, discord, json, telegram, ntfy or email)"
+                "unknown webhook format {other:?} (slack, discord, json, telegram, ntfy, email or webpush)"
             ),
         })
     }
@@ -572,6 +602,8 @@ impl WebhookSpec {
         let lower = self.url.to_ascii_lowercase();
         if self.format == WebhookFormat::Email {
             MailTarget::parse(&self.url)?;
+        } else if self.format == WebhookFormat::WebPush {
+            PushTarget::parse(&self.url)?;
         } else {
             ensure!(
                 lower.starts_with("https://") || lower.starts_with("http://"),
@@ -721,6 +753,75 @@ pub fn url_host(url: &str) -> &str {
         return v6.split(']').next().unwrap_or("");
     }
     host.split(':').next().unwrap_or("")
+}
+
+/// A Web Push subscription as a webhook URL (1.23): the push service's
+/// endpoint, and after `#` the browser's P-256 key (`p256dh`, 65 bytes)
+/// and authentication secret (`auth`, 16 bytes), both base64url as the
+/// browser's `PushSubscription.toJSON()` gives them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushTarget {
+    pub endpoint: String,
+    pub p256dh: [u8; 65],
+    pub auth: [u8; 16],
+}
+
+impl PushTarget {
+    pub fn parse(url: &str) -> Result<Self> {
+        let (endpoint, keys) = url.split_once('#').context(
+            "a Web Push URL carries the subscription's keys: ENDPOINT#p256dh=KEY&auth=SECRET",
+        )?;
+        let lower = endpoint.to_ascii_lowercase();
+        let host = url_host(endpoint);
+        let loopback = host == "localhost"
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        ensure!(
+            lower.starts_with("https://") || lower.starts_with("http://") && loopback,
+            "a push endpoint must be https:// (http:// only on this machine)"
+        );
+        ensure!(!host.is_empty(), "the push endpoint has no host");
+        let key = |name: &str| -> Result<Vec<u8>> {
+            let v = keys
+                .split('&')
+                .find_map(|kv| kv.strip_prefix(name).and_then(|r| r.strip_prefix('=')))
+                .with_context(|| format!("the push URL has no {name}"))?;
+            let v = v.trim_end_matches('=');
+            data_encoding::BASE64URL_NOPAD
+                .decode(v.as_bytes())
+                .with_context(|| format!("{name} is not base64url"))
+        };
+        let p256dh: [u8; 65] = key("p256dh")?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("p256dh must be a 65-byte P-256 key"))?;
+        ensure!(p256dh[0] == 4, "p256dh must be an uncompressed P-256 key");
+        let auth: [u8; 16] = key("auth")?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("auth must be 16 bytes"))?;
+        Ok(Self {
+            endpoint: endpoint.to_string(),
+            p256dh,
+            auth,
+        })
+    }
+
+    /// The webhook URL of a subscription.
+    pub fn url(endpoint: &str, p256dh: &str, auth: &str) -> String {
+        format!(
+            "{endpoint}#p256dh={}&auth={}",
+            p256dh.trim_end_matches('='),
+            auth.trim_end_matches('=')
+        )
+    }
+
+    /// The origin of the endpoint, VAPID's audience: `https://host[:port]`.
+    pub fn origin(&self) -> String {
+        let (scheme, rest) = self.endpoint.split_once("://").unwrap_or(("https", ""));
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        format!("{}://{authority}", scheme.to_ascii_lowercase())
+    }
 }
 
 /// A URL with everything after the host hidden: webhook URLs carry their

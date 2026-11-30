@@ -2166,6 +2166,31 @@ impl ClusterFile {
     }
 
     pub fn resolve(self, base: &Path, inline_limit: u64) -> Result<ApplySpec> {
+        self.resolve_with(base, inline_limit, false, &|var| {
+            std::env::var(var).with_context(|| format!("environment variable {var} is not set"))
+        })
+    }
+
+    /// [`Self::resolve`] for a file someone else sent (the dashboard's
+    /// editor, 1.23): schedules' job files must be inside `base`, as must
+    /// every file they name ([`JobFile::load_split_confined`]), and
+    /// `url_env` is looked up with `env`.
+    pub fn resolve_confined(
+        self,
+        base: &Path,
+        inline_limit: u64,
+        env: &dyn Fn(&str) -> Result<String>,
+    ) -> Result<ApplySpec> {
+        self.resolve_with(base, inline_limit, true, env)
+    }
+
+    fn resolve_with(
+        self,
+        base: &Path,
+        inline_limit: u64,
+        confined: bool,
+        env: &dyn Fn(&str) -> Result<String>,
+    ) -> Result<ApplySpec> {
         let mut spec = ApplySpec::default();
         for (node, n) in self.nodes {
             let mut taints = n
@@ -2220,8 +2245,24 @@ impl ClusterFile {
             let mut job = match &s.job {
                 Some(path) => {
                     let job_path = base.join(path);
-                    let (job, upload) = JobFile::load_split(&job_path, inline_limit)
-                        .with_context(|| format!("schedule {name}: {}", job_path.display()))?;
+                    let loaded = if confined {
+                        crate::job::validate_rel_path(&path.to_string_lossy().replace('\\', "/"))
+                            .with_context(|| format!("schedule {name}: job {path:?}"))
+                            .and_then(|()| {
+                                JobFile::load_split_confined(&job_path, inline_limit).with_context(
+                                    || {
+                                        format!(
+                                            "schedule {name}: {} (attach it with the file)",
+                                            path.display()
+                                        )
+                                    },
+                                )
+                            })
+                    } else {
+                        JobFile::load_split(&job_path, inline_limit)
+                            .with_context(|| format!("schedule {name}: {}", job_path.display()))
+                    };
+                    let (job, upload) = loaded?;
                     ensure!(
                         upload.is_empty(),
                         "schedule {name}: the job's input files are too large to keep with a schedule; put them in the file store (`pumasi store put`) and mount them with `store:NAME`"
@@ -2270,9 +2311,7 @@ impl ClusterFile {
         for (name, w) in self.webhooks {
             let url = match (w.url, w.url_env) {
                 (Some(u), None) => u,
-                (None, Some(var)) => std::env::var(&var).with_context(|| {
-                    format!("webhook {name}: environment variable {var} is not set")
-                })?,
+                (None, Some(var)) => env(&var).with_context(|| format!("webhook {name}"))?,
                 _ => bail!("webhook {name}: give url or url_env (one of them)"),
             };
             let format = match &w.format {

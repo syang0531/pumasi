@@ -49,6 +49,7 @@ pub fn routes(uploads: DefaultBodyLimit) -> Router<St> {
         .route("/webhooks/{name}/test", post(test_webhook))
         .route("/net", get(net))
         .route("/energy", get(energy))
+        .route("/scores", get(scores))
         .route("/jobs", post(submit).layer(uploads))
         .route("/jobs/{id}", get(job))
         .route("/jobs/{id}/cancel", post(cancel))
@@ -254,11 +255,17 @@ async fn events(axum::extract::State(st): S, a: Api, Query(q): Query<EventsQuery
 /// The alerts view, with the 1.6 tuning merged in when the control
 /// plane has it.
 async fn alerts(axum::extract::State(st): S, a: Api) -> Response {
-    // The true webhook formats from 1.22 (older control planes answer
-    // only `Alerts`).
-    let r = match call(&st, &a, AdminOp::AlertsFull).await {
+    // Every format this dashboard knows (1.23), else the true formats up
+    // to 1.22's (older control planes answer only `Alerts`).
+    let known = AdminOp::AlertsKnown {
+        formats: pumasi_proto::monitor::WEBHOOK_FORMATS,
+    };
+    let r = match call(&st, &a, known).await {
         Ok(r @ AdminResponse::Alerts(_)) => Ok(r),
-        _ => call(&st, &a, AdminOp::Alerts).await,
+        _ => match call(&st, &a, AdminOp::AlertsFull).await {
+            Ok(r @ AdminResponse::Alerts(_)) => Ok(r),
+            _ => call(&st, &a, AdminOp::Alerts).await,
+        },
     };
     let mut v = match r {
         Ok(AdminResponse::Alerts(v)) => match serde_json::to_value(&*v) {
@@ -826,6 +833,18 @@ async fn energy(axum::extract::State(st): S, a: Api, Query(q): Query<EnergyQuery
         st,
         a,
         AdminOp::Energy {
+            days: q.days.unwrap_or(7),
+        },
+    )
+    .await
+}
+
+/// Every node's score once an hour over the last `days` days (1.23).
+async fn scores(axum::extract::State(st): S, a: Api, Query(q): Query<EnergyQuery>) -> Response {
+    simple_read(
+        st,
+        a,
+        AdminOp::ScoreHistory {
             days: q.days.unwrap_or(7),
         },
     )

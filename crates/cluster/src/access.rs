@@ -143,7 +143,9 @@ fn op_name(op: &AdminOp) -> &'static str {
         ApplySched { .. } => "apply cluster files",
         Energy { .. } => "read energy",
         SetNodeEnergy { .. } => "change electricity prices",
-        AlertsFull => "read alerts",
+        AlertsFull | AlertsKnown { .. } => "read alerts",
+        ScoreHistory { .. } => "read honeypots and scores",
+        PushKey => "read the push key",
     }
 }
 
@@ -209,6 +211,9 @@ pub fn admit(st: &State, caller: &Caller, op: AdminOp) -> Result<AdminOp> {
             | JobRuns { .. }
             | Energy { .. }
             | AlertsFull
+            | AlertsKnown { .. }
+            | ScoreHistory { .. }
+            | PushKey
             | HaStatus => Ok(op),
             other => Err(denied(caller, &other)),
         },
@@ -335,6 +340,7 @@ fn submitter(st: &State, caller: &Caller, account: &str, op: AdminOp) -> Result<
         | Events { .. }
         | Alerts
         | AlertsFull
+        | AlertsKnown { .. }
         | Energy { .. }
         | AlertTuning
         | Net
@@ -343,6 +349,8 @@ fn submitter(st: &State, caller: &Caller, account: &str, op: AdminOp) -> Result<
         | AlertTexts) => op,
         op @ (Status
         | Verify
+        | ScoreHistory { .. }
+        | PushKey
         | JobCaps
         | NodePower
         | Accounts

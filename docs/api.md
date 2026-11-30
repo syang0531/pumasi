@@ -580,9 +580,11 @@ curl -sS -X PUT -H "Authorization: Bearer $PUMASI_ADMIN_TICKET" -H 'Content-Type
 ```
 <!-- ci: curl -sS -X PUT -H "Authorization: Bearer $PUMASI_ADMIN_TICKET" -H 'Content-Type: application/json' -d '{"slots": 1, "max_cpu_percent": null, "only_on_ac": false, "idle_minutes": null, "hours": ""}' "$PUMASI_URL/api/v1/nodes/node-a/settings" | grep -q 'by hand' -->
 
-`POST /api/v1/apply` takes a `cluster.toml` as text (no schedules, no
-`url_env`, never pruning) and, with `dry_run`, answers with what would
-change:
+`POST /api/v1/apply` takes a `cluster.toml` as text and, with
+`dry_run`, answers with what would change. A schedule may not name a job
+file (leave `job` out to keep the schedule's job; the dashboard's editor
+takes job files attached with the text), `url_env` reads only `PUMASI_`
+variables of the dashboard's environment, and nothing is pruned:
 
 ```sh
 curl -fsS -X POST -H "Authorization: Bearer $PUMASI_ADMIN_TICKET" -H 'Content-Type: application/json' \
@@ -749,6 +751,14 @@ node's settings and temperature state:
 curl -fsS -H "Authorization: Bearer $PUMASI_TICKET" "$PUMASI_URL/api/v1/energy?days=30"
 ```
 <!-- ci: curl -fsS -H "Authorization: Bearer $PUMASI_TICKET" "$PUMASI_URL/api/v1/energy?days=30" | jq -e '(.days | type) == "array" and (.nodes[] | select(.name == "node-a") | .settings.cheap.from == 23 and .hot_since_unix == null) and (.utc_offset | test("^[+-]"))' -->
+
+Each node's score once an hour (since 1.23; kept 400 days), oldest
+first, as `[hour start in unix seconds, score]`:
+
+```sh
+curl -fsS -H "Authorization: Bearer $PUMASI_TICKET" "$PUMASI_URL/api/v1/scores?days=7"
+```
+<!-- ci: curl -fsS -H "Authorization: Bearer $PUMASI_TICKET" "$PUMASI_URL/api/v1/scores?days=7" | jq -e 'type == "array" and all(.[]; has("node") and has("name") and (.points | type) == "array")' -->
 
 Every route, with its parameters, is in `$PUMASI_URL/api/openapi.json`
 (OpenAPI 3.1), which code generators and tools such as Postman read.

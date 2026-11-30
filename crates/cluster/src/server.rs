@@ -1649,6 +1649,17 @@ async fn agent_session(shared: Arc<Shared>, conn: Connection) -> Result<()> {
 
 /// Alerts for a client that may be older than 1.22: webhooks in the
 /// formats 1.22 added show as JSON.
+/// The view with the formats past the first `known` shown as JSON.
+fn formats_known(
+    mut v: pumasi_proto::monitor::AlertsView,
+    known: u8,
+) -> pumasi_proto::monitor::AlertsView {
+    for w in &mut v.webhooks {
+        w.format = w.format.shown_to(known);
+    }
+    v
+}
+
 fn old_formats(mut v: pumasi_proto::monitor::AlertsView) -> pumasi_proto::monitor::AlertsView {
     for w in &mut v.webhooks {
         if w.format.is_new() {
@@ -3757,7 +3768,21 @@ fn handle_admin(inner: &Inner, caller: &Caller, op: AdminOp) -> AdminResponse {
         AdminOp::Alerts => Ok(AdminResponse::Alerts(Box::new(old_formats(
             inner.state().alerts_view(),
         )))),
-        AdminOp::AlertsFull => Ok(AdminResponse::Alerts(Box::new(inner.state().alerts_view()))),
+        // 1.22 clients know the formats up to email.
+        AdminOp::AlertsFull => Ok(AdminResponse::Alerts(Box::new(formats_known(
+            inner.state().alerts_view(),
+            6,
+        )))),
+        AdminOp::AlertsKnown { formats } => Ok(AdminResponse::Alerts(Box::new(formats_known(
+            inner.state().alerts_view(),
+            formats,
+        )))),
+        AdminOp::ScoreHistory { days } => Ok(AdminResponse::ScoreHistory(
+            inner.state().score_history(days),
+        )),
+        AdminOp::PushKey => Ok(AdminResponse::PushKey(
+            inner.state().vapid_key()?.public_b64(),
+        )),
         AdminOp::Energy { days } => Ok(AdminResponse::Energy(Box::new(
             inner.state().energy_view(days),
         ))),

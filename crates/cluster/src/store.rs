@@ -171,6 +171,13 @@ const NODE_ENERGY: TableDefinition<&str, &[u8]> = TableDefinition::new("node_ene
 /// Key: (node id, local day number). Its energy by hour and the CU its
 /// runs were worth that day (1.22).
 const ENERGY_DAYS: TableDefinition<(&str, i32), &[u8]> = TableDefinition::new("energy_days");
+/// Key: (node id, UTC day number). Its score each hour (1.23).
+const SCORE_DAYS: TableDefinition<(&str, i32), &[u8]> = TableDefinition::new("score_days");
+/// The control plane's VAPID key for Web Push (1.23), PKCS#8.
+pub const VAPID_META: &str = "vapid";
+
+/// A node's day of hourly scores: (node id, UTC day) and 24 scores.
+pub type ScoreDay = ((String, i32), Vec<u16>);
 /// Meta key of the SCIM tokens (their hashes).
 const SCIM_TOKENS_META: &str = "scim_tokens";
 
@@ -254,7 +261,8 @@ macro_rules! tables {
             TASK_RUNS,
             SCHEDULE_MORE,
             NODE_ENERGY,
-            ENERGY_DAYS
+            ENERGY_DAYS,
+            SCORE_DAYS
         )
     };
 }
@@ -694,6 +702,7 @@ impl Store {
         tx.open_table(SCHEDULE_MORE)?;
         tx.open_table(NODE_ENERGY)?;
         tx.open_table(ENERGY_DAYS)?;
+        tx.open_table(SCORE_DAYS)?;
         let schema = {
             let mut meta = tx.open_table(META)?;
             let stored = meta.get(SCHEMA_META)?.map(|v| v.value().to_vec());
@@ -1630,6 +1639,40 @@ impl Store {
                 let (node, day) = k.value();
                 if day < before {
                     b.del(ENERGY_DAYS, (node, day));
+                }
+            }
+        }
+        self.commit(b)
+    }
+
+    /// Nodes' hourly scores from UTC day `since` on (1.23).
+    pub fn score_days(&self, since: i32) -> Result<Vec<ScoreDay>> {
+        let tx = self.read()?;
+        let mut out = Vec::new();
+        for row in tx.open_table(SCORE_DAYS)?.iter()? {
+            let (k, v) = row?;
+            let (node, day) = k.value();
+            if day >= since {
+                out.push(((node.to_string(), day), dec(v.value())?));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Writes nodes' days of scores, and deletes the days before
+    /// `prune_before`.
+    pub fn put_score_days(&self, rows: &[ScoreDay], prune_before: Option<i32>) -> Result<()> {
+        let mut b = Batch::default();
+        for ((node, day), r) in rows {
+            b.put(SCORE_DAYS, (node.as_str(), *day), enc(r).as_slice());
+        }
+        if let Some(before) = prune_before {
+            let tx = self.read()?;
+            for row in tx.open_table(SCORE_DAYS)?.iter()? {
+                let (k, _) = row?;
+                let (node, day) = k.value();
+                if day < before {
+                    b.del(SCORE_DAYS, (node, day));
                 }
             }
         }

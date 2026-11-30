@@ -39,6 +39,8 @@ rustls.workspace = true
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 # Built-in WASM honeypots are written as WAT (1.20).
 wat.workspace = true
+# Web Push (1.23): VAPID signatures and the RFC 8291 encryption.
+ring.workspace = true
 
 [dev-dependencies]
 iroh-relay.workspace = true
@@ -46,7 +48,6 @@ rcgen.workspace = true
 pumasi-agent.workspace = true
 axum.workspace = true
 ldap3_proto.workspace = true
-ring.workspace = true
 futures.workspace = true
 tokio-util = { workspace = true, features = ["codec"] }
 tracing-subscriber.workspace = true

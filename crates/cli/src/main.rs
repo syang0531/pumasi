@@ -193,6 +193,10 @@ enum Cmd {
     /// Each node's score (uptime, checks and honeypots, finished runs) and
     /// the disk the cluster timed.
     Score {
+        /// Each node's score over the last DAYS days instead (1.23): kept
+        /// once an hour by the control plane, as the dashboard's trend.
+        #[arg(long, value_name = "DAYS")]
+        days: Option<u32>,
         #[arg(short = 'o', long, value_enum, default_value = "table")]
         output: manage::Output,
         #[command(flatten)]
@@ -1805,7 +1809,16 @@ async fn run(cli: Cli) -> Result<i32> {
         } => energy_cmd::energy(&home, days, node, by_account, output, &admin).await,
         Cmd::Gpu(cmd) => gpu_cmd::run(&home, cmd).await,
         Cmd::Honeypot(cmd) => verify_cmd::honeypot(&home, cmd).await,
-        Cmd::Score { output, admin } => verify_cmd::score(&home, output, &admin).await,
+        Cmd::Score {
+            days: Some(days),
+            output,
+            admin,
+        } => verify_cmd::score_history(&home, days, output, &admin).await,
+        Cmd::Score {
+            days: None,
+            output,
+            admin,
+        } => verify_cmd::score(&home, output, &admin).await,
         Cmd::Sensors { raw } => {
             let home = home.clone();
             tokio::task::spawn_blocking(move || sensors(&home, raw)).await??;
@@ -2697,7 +2710,9 @@ async fn agent(
             },
             smoke_test: true,
         }),
-        corrupt_results: false,
+        // A cheating provider for the dashboard's end-to-end tests (1.23):
+        // results that succeed come back altered, so honeypots fail.
+        corrupt_results: std::env::var_os("PUMASI_TEST_CORRUPT_RESULTS").is_some(),
         gpus: !opts.no_gpus,
         fake_gpus: None,
         webgpu: (opts.allow_webgpu && !opts.no_gpus).then(|| pumasi_agent::webgpu::Options {

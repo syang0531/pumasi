@@ -64,7 +64,7 @@ machines.
 | 36 | 1.20 | Result checks: honeypot tasks, disk and memory challenges, re-benchmarks | done |
 | 37 | 1.21 | Cluster management: retries, reruns, suspended jobs, periodic checkpoints, what tasks really use | done |
 | 38 | 1.22 | Monitoring: energy per task, electricity against earnings, pausing when hot, more alert channels | done |
-| 39 | 1.23 | Dashboard: what is still CLI-only, and alerts pushed to the phone | planned |
+| 39 | 1.23 | Dashboard: what is still CLI-only, and alerts pushed to the phone | done |
 | 40 | 1.24 | MicroVMs and old Intel Macs: warm guests with networks, snapshots, memory given back, fans | planned |
 | 41 | 1.25 | GPUs: built-in GPU honeypots, what each task uses, GPU health | planned |
 | 42 | 1.26 | File store: datasets as folders on your machine, retention, sharing between accounts | planned |
@@ -1002,6 +1002,27 @@ failed tasks, prunes from the editor after its diff, uploads a binary
 for a canary, and receives a test alert through a push subscription in
 Chromium. By hand: the owner's phone shows a push notice when a node
 goes offline.
+
+Done in 1.23.0 ([release notes](releases/v1.23.0.md),
+[details](architecture.md#phase-39-dashboard-123)).
+What differs from the plan: result checks have their own page, Checks,
+next to Nodes; a honeypot is made from a finished job's succeeded tasks
+(up to 16) with a button on the job's page, and the score over time is
+recorded by the control plane once an hour for each node and kept 400
+days, also in `pumasi score --days N` and `GET /api/v1/scores`. Rerun,
+suspend and resume and each task's use and energy were already on the
+job page (1.21, 1.22); the submit form adds retries and "retry on",
+which override the job file's. A push subscription is a webhook of the
+new format `webpush`, one per device, so it is tested, silenced and
+removed like any webhook; the VAPID key is made by the control plane the
+first time one is added. Phones need HTTPS (the tunnel or TLS), and iOS
+needs the dashboard added to the Home Screen first. The editor's job
+files are attached with the text (files or a folder) and read from them
+only; `url_env` reads only `PUMASI_` variables; prune needs a Preview of
+the same text first and also removes webhooks and file silences the file
+does not name, so the export writes webhooks as `keep = true` tables. The
+Playwright gate also covers the hold of a provider that returns wrong
+results, from its failed honeypot to its release.
 
 ## 40. MicroVMs and old Intel Macs: warm guests with networks, snapshots, memory given back, fans (1.24)
 

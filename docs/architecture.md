@@ -4358,6 +4358,127 @@ Telegram, ntfy and email webhooks as `json`. Replicas of 1.21 do not
 know the two new tables, so a cluster with replicas upgrades them
 together, as before.
 
+## Phase 39: Dashboard (1.23)
+
+Release 1.23 brings what was still CLI-only into the browser and sends
+alerts to phones. A Checks page lists honeypots (made from a finished
+job, removed), held earnings (released), the verify policy (edited) and
+each node's score over time; the submit form takes retries; the
+`cluster.toml` editor takes job files, `url_env` and prune; the Upgrade
+panel uploads your own binaries for a rollout or a canary; and the
+dashboard installs as a web app whose alerts arrive as Web Push notices.
+The code is `pumasi_cluster::webpush` (RFC 8291 encryption, RFC 8292
+VAPID), `pumasi_cluster::scores` (the hourly scores) and the dashboard's
+`pages::checks`, `assets/sw.js` and `assets/manifest.webmanifest`. The
+agent protocol stays 14, minor 12; the stored layout (7) is unchanged.
+
+### Wire and storage
+
+New admin ops come last: `ScoreHistory { days }` (answers
+`AdminResponse::ScoreHistory`, a `ScoreSeries` per node: the hour's start
+and the score), `PushKey` (the control plane's VAPID public key,
+base64url) and `AlertsKnown { formats }`. `WebhookFormat` gains
+`WebPush` at the end; `AlertsFull` keeps showing a 1.22 client the six
+formats it knows and the rest as `Json`, and `AlertsKnown` takes the
+number of formats the client knows (`WEBHOOK_FORMATS`, 7 now), so later
+formats need no new op; 1.23 clients ask it first. One table is
+appended: `score_days` (24 hourly scores by node id and UTC day,
+`u16::MAX` for an hour without one), replicated like the others. The
+VAPID key is a PKCS#8 P-256 key under the META key `vapid`, made by the
+leader the first time a push subscription is added or the key is asked
+for, so it moves with the store. Viewers may read `ScoreHistory`,
+`PushKey` and `AlertsKnown`; submitters too.
+
+### Scores over time
+
+`record_scores` runs with the monitor's flush (every 15 s): the first
+flush of a UTC hour stores every member's score (`provider_score`, the
+one placement uses), and a node that joins later in the hour is stored
+at the next flush. `flush_scores` writes the days that changed and drops
+days older than 400 once a day. `score_history(days)` serves the current
+members' points, oldest first; the Checks page draws them with the
+energy charts' line chart (dates once the span is two days or more), and
+`pumasi score --days N` prints a row per node with a block for each day (its lowest score).
+
+### Web Push
+
+A push subscription is a webhook of format `webpush` whose URL is the
+push service's endpoint with the browser's keys in the fragment
+(`ENDPOINT#p256dh=…&auth=…`, base64url; `https`, or `http` to a loopback
+host for tests), so routing, tests, failure counts, silences and
+removal are the webhooks'. Delivery encrypts the notice for the
+subscription (`aes128gcm`: an ephemeral P-256 key, HKDF over the ECDH
+secret and the subscription's auth secret, one record of up to 4096
+bytes, longer bodies cut) and signs a VAPID token (ES256 JWT, audience
+the endpoint's origin, 12 hours, subject the project's URL) sent as
+`Authorization: vapid t=…, k=…`, with `TTL` (a day) and `Urgency: high`
+for firing alerts. A 404 or 410 means the subscription ended and is
+reported as the webhook's error. The notice is JSON (`title`, `body`,
+`tag` per rule and subject, `status`, `level`, `url`), which the service
+worker shows with `showNotification`; the same tag replaces the notice
+when the alert resolves, and critical alerts stay until dismissed.
+Clicking one opens Events.
+
+The dashboard serves `/manifest.webmanifest` (standalone, icons of 192
+and 512 pixels and an SVG one) and `/sw.js` from the root so the worker's
+scope is the whole dashboard; the worker caches nothing. Events shows
+admins a "Turn on notices on this device" button: it asks for notification permission,
+subscribes with the control plane's public key and posts the
+subscription to `/events/push`, which adds the webhook (named `phone`
+unless named otherwise) and sends a test notice. Phones need HTTPS: a
+dashboard reached through the tunnel or behind TLS. On iOS (16.4 or
+later) the dashboard must first be added to the Home Screen and opened
+from there.
+
+### Checks page
+
+`/checks` shows held accounts with a Release button (`HoneypotRelease`),
+the score trend and table for 1, 7, 30 or 90 days, honeypots with their
+state and a Remove button, the latest honeypot runs, a form that makes
+honeypots from a job's succeeded tasks (also a button on a finished job's
+page, up to 16 tasks), and for admins the verify policy as a form
+(`SetVerifyPolicy` with only the changed fields). Its numbers are also
+`GET /api/v1/scores?days=N`.
+
+### The `cluster.toml` editor
+
+The editor is a multipart form: the text, and files or a folder
+attached with it. A schedule's `job` is a relative path among the
+attached files (`ClusterFile::resolve_confined`: the path is checked like
+a job's file paths and the job file and its inputs are read from the
+attached tree only), so the dashboard host's own files are never read.
+`url_env` reads only `PUMASI_` variables of the dashboard's environment.
+Prune removes the schedules, webhooks and silences (those a
+`cluster.toml` made) the file does not name; it needs a Preview of the same text first (the preview's hash comes
+back in a hidden field), and both list what would be or was removed.
+The export lists webhooks as `[webhooks.NAME] keep = true` with their
+format and target in a comment, since their URLs carry secrets; `keep`
+tables are left out of the apply but count as named for prune.
+
+### Your own binaries
+
+The Upgrade panel's "Roll out your own binaries" form uploads one or more
+`pumasi` binaries: each is read for its target and version (the build
+info `read_build_info` finds), hashed, sent in `RELEASE_CHUNK` pieces and
+rolled out like `upgrade rollout FILES`, or to the checked canary nodes
+with soak, task and hold settings like `--canary`. A binary that speaks
+another protocol needs "even if it speaks another protocol" checked, as `--force` does.
+
+### Jobs
+
+The submit form's retries and "retry on" override the job file's
+`retries`/`retry_on` (keeping its `retry_delay`); "retry on" alone is
+refused.
+
+### Compatibility
+
+A 1.22 control plane refuses the new ops: the Checks page shows no
+trend, `pumasi score --days` says the control plane is older than 1.23,
+Events shows no push box, and `webhook add` of a `webpush` URL says
+webpush came in 1.23. 1.22 clients see `webpush` webhooks as `json`.
+Replicas of 1.22 do not know the new table, so a cluster with replicas
+upgrades them together, as before.
+
 ## Not yet
 
 - Remote API: ACME has no DNS-01 (no wildcard certificates) and no
@@ -4396,14 +4517,14 @@ together, as before.
   Windows desktops without a hardware monitor (LibreHardwareMonitor, Open
   Hardware Monitor, HWiNFO) often have no temperature (few boards fill in
   ACPI thermal zones), and the monitors start with a sign-in.
-- Dashboard: the `cluster.toml` editor takes no job files and no
-  `url_env`, never prunes, and shows only the silences a 1.17 or later
-  `cluster.toml` made (older ones once the file is applied again); the
-  Upgrade panel's canary
-  checkboxes appear only with a published release to upgrade to (canary
-  rollouts of your own binaries are `pumasi upgrade rollout --canary`);
-  node settings need an agent run as a service (1.4 or later) that is
-  online.
+- Dashboard: the `cluster.toml` editor shows only the silences a 1.17
+  or later `cluster.toml` made (older ones once the file is applied
+  again), and prune keeps webhooks only through `keep = true` tables
+  (the export writes them); node settings need an agent run as a service
+  (1.4 or later) that is online; push notices need HTTPS (the tunnel or
+  TLS) and, on iOS, the dashboard added to the Home Screen; the
+  notification permission and subscription are per browser, so each
+  device is turned on from its own browser.
 - WebGPU: a task's adapters come from one node, optional features are
   limited to `shader-f16` and subgroups, and WebGPU tasks are core
   modules only (no `wasi:webgpu` components until Wasmtime runs them).

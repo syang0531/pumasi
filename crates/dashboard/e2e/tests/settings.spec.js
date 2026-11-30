@@ -202,10 +202,11 @@ test("cluster.toml: preview the diff, then apply", async ({ page, request }) => 
   a = status.nodes.find((n) => n.info.name === "node-a");
   expect(a.config.labels.room).toBe("e2e");
 
-  // Schedules are refused: they name job files.
+  // A schedule's job file must be one of the attached files, by a
+  // relative path: the dashboard host's own files are not read.
   await text.fill('[schedules.x]\ncron = "@daily"\njob = "/etc/passwd"\n');
   await page.getByRole("button", { name: "Preview" }).click();
-  await expect(page.locator("#flash .flash.bad")).toContainText("Schedules page");
+  await expect(page.locator("#flash .flash.bad")).toContainText("/etc/passwd");
 });
 
 test("a node's availability is written to its agent.toml", async ({ page }) => {

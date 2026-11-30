@@ -56,6 +56,10 @@ module.exports = async () => {
     120_000,
   );
   const urlFile = path.join(work, "ui.url");
+  // A cluster.toml webhook may take its URL from a PUMASI_ variable of
+  // the dashboard host (phase39.spec.js). Set here, it also reaches the
+  // workers, so a dashboard a test starts again has it too.
+  process.env.PUMASI_E2E_HOOK = "http://127.0.0.1:9/e2e-hook";
   const ui = start("ui", ["--home", home("cluster"), "ui", "--no-open", "--listen", "127.0.0.1:0", "--url-file", urlFile]);
   const url = await waitFor("the dashboard", () => fs.existsSync(urlFile) && fs.readFileSync(urlFile, "utf8").trim());
   const fixtures = path.join(work, "job");

@@ -343,6 +343,68 @@ pub async fn score(home: &Path, output: Output, admin: &AdminArgs) -> Result<i32
     Ok(0)
 }
 
+/// `pumasi score --days N` (1.23): each node's hourly scores as a line of
+/// blocks, one a day (its lowest score that day), with the lowest and the
+/// latest.
+pub async fn score_history(
+    home: &Path,
+    days: u32,
+    output: Output,
+    admin: &AdminArgs,
+) -> Result<i32> {
+    let client = connect_admin(home, admin).await?;
+    let res = client.call(AdminOp::ScoreHistory { days }).await;
+    client.close().await;
+    let hist = match res {
+        Ok(AdminResponse::ScoreHistory(h)) => h,
+        Ok(_) => bail!("unexpected response"),
+        Err(e) => {
+            return Err(e.context(
+                "this control plane keeps no score history (it came in 1.23); upgrade it with `pumasi upgrade`",
+            ));
+        }
+    };
+    match output {
+        Output::Json => out!("{}", serde_json::to_string_pretty(&hist)?),
+        Output::Table => {
+            out!(
+                "{:<16} {:>6} {:>6}  ONE BLOCK A DAY (ITS LOWEST), OLDEST FIRST",
+                "NODE",
+                "LOWEST",
+                "NOW"
+            );
+            for s in &hist {
+                let lowest = s.points.iter().map(|p| p.1).min().unwrap_or(0);
+                let now = s.points.last().map_or(0, |p| p.1);
+                out!(
+                    "{:<16} {:>6} {:>6}  {}",
+                    crate::truncate(&s.name, 16),
+                    lowest,
+                    now,
+                    daily_blocks(&s.points)
+                );
+            }
+            if hist.is_empty() {
+                err!("(no scores yet: the control plane records them once an hour)");
+            }
+        }
+    }
+    Ok(0)
+}
+
+/// One block per day with points, by the day's lowest score.
+pub fn daily_blocks(points: &[(u64, u16)]) -> String {
+    const BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let mut days: std::collections::BTreeMap<u64, u16> = std::collections::BTreeMap::new();
+    for &(t, v) in points {
+        let d = days.entry(t / 86_400).or_insert(v);
+        *d = (*d).min(v);
+    }
+    days.values()
+        .map(|&v| BLOCKS[(v.min(1000) as usize * 7 + 500) / 1000])
+        .collect()
+}
+
 fn disk_note(s: &ProviderScore) -> String {
     match (&s.disk, s.disk_label) {
         (Some(d), Some(l)) => format!(
@@ -409,5 +471,14 @@ pub async fn node_score(client: &pumasi_cluster::AdminClient, id: &str) -> Optio
     match client.call(AdminOp::Verify).await {
         Ok(AdminResponse::Verify(v)) => v.scores.into_iter().find(|s| s.node == id),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_block_a_day_by_its_lowest() {
+        let pts = [(0, 1000), (3600, 400), (86_400, 0), (2 * 86_400, 1000)];
+        assert_eq!(super::daily_blocks(&pts), "▄▁█");
     }
 }

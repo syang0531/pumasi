@@ -1424,6 +1424,22 @@ pub enum AdminOp {
     /// shows the formats 1.22 added (Telegram, ntfy, email) as JSON, which
     /// older clients can read.
     AlertsFull,
+    // 1.23 from here.
+    /// Every node's score once an hour over the last `days` days, oldest
+    /// first ([`AdminResponse::ScoreHistory`]).
+    ScoreHistory {
+        days: u32,
+    },
+    /// The control plane's VAPID public key, which browsers subscribe to
+    /// push notices with ([`AdminResponse::PushKey`]).
+    PushKey,
+    /// [`AdminOp::Alerts`] with the first `formats` webhook formats as
+    /// themselves and any later one as JSON: a client sends the number it
+    /// knows ([`crate::monitor::WEBHOOK_FORMATS`]), so a format added after
+    /// it never breaks its decoding.
+    AlertsKnown {
+        formats: u8,
+    },
 }
 
 /// The longest [`AdminOp::JobWait`] and [`AdminOp::LogsWait`] (1.19):
@@ -1871,6 +1887,11 @@ pub enum AdminResponse {
     JobRuns(Box<crate::attempt::JobRunsView>),
     // 1.22 from here.
     Energy(Box<crate::energy::EnergyView>),
+    // 1.23 from here.
+    ScoreHistory(Vec<crate::verify::ScoreSeries>),
+    /// An uncompressed P-256 public key, base64url without padding (the
+    /// `applicationServerKey` of `pushManager.subscribe`).
+    PushKey(String),
 }
 
 /// One task of a job: the node it ran on by name, and how long each part

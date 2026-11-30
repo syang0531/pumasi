@@ -557,6 +557,11 @@ pub struct State {
     pub(crate) runs: crate::runs::RunState,
     /// Electricity prices, energy by day, nodes paused for heat (1.22).
     pub(crate) energy: crate::energy::EnergyState,
+    /// Each node's score once an hour (1.23).
+    pub(crate) scores: crate::scores::ScoreHistory,
+    /// The VAPID key Web Push notices are signed with (1.23), made the
+    /// first time the leader needs it and kept in the database.
+    pub(crate) vapid: Option<std::sync::Arc<crate::webpush::Vapid>>,
 }
 
 /// What a run holding part of a GPU (1.10) finds in its environment:
@@ -667,6 +672,8 @@ impl State {
             verify: Default::default(),
             runs: Default::default(),
             energy: Default::default(),
+            scores: Default::default(),
+            vapid: None,
         };
         let mut job_sched: HashMap<u128, JobSched> = snap.job_sched.into_iter().collect();
         let mut job_gpu: HashMap<u128, GpuRequest> = snap.job_gpu.into_iter().collect();
@@ -789,6 +796,7 @@ impl State {
         state.load_verify()?;
         state.load_runs()?;
         state.load_energy()?;
+        state.load_scores()?;
         let now = now_unix();
         state.tokens.retain(|t| t.expires_unix > now);
         info!(
@@ -6564,6 +6572,52 @@ mod tests {
         let (_, cancelled) = cancels(&mut a_rx);
         assert_eq!(cancelled.len(), 1);
         assert_eq!(st.jobs[&id].tasks[0].state, TaskState::Pending);
+    }
+
+    #[test]
+    fn scores_are_kept_each_hour_also_for_a_node_that_joins_late() {
+        let mut st = state();
+        let (a, _rx) = join(&mut st, "a", vec![Executor::Wasm], None);
+        let now = now_unix();
+        st.record_scores(now);
+        // Joins later in the same hour: recorded at the next flush.
+        let (b, _rx2) = join(&mut st, "b", vec![Executor::Wasm], None);
+        st.record_scores(now + 1);
+        let hist = st.score_history(1);
+        let points = |id: &str| {
+            hist.iter()
+                .find(|s| s.node == id)
+                .map(|s| s.points.clone())
+                .unwrap_or_default()
+        };
+        assert_eq!(points(&a).len(), 1);
+        assert_eq!(points(&b).len(), 1);
+        assert!(points(&a)[0].1 <= 1000);
+        assert_eq!(points(&a)[0].0, now / 3_600 * 3_600);
+        // The same hour again records nothing new; the next hour does.
+        st.record_scores(now + 2);
+        assert_eq!(
+            st.score_history(1)
+                .iter()
+                .map(|s| s.points.len())
+                .sum::<usize>(),
+            2
+        );
+        st.record_scores(now + 3_600);
+        let n: usize = st.score_history(2).iter().map(|s| s.points.len()).sum();
+        assert_eq!(n, 4);
+        // Written with the monitor's flush and read back.
+        st.flush_scores();
+        let mut again = crate::scores::ScoreHistory::default();
+        std::mem::swap(&mut again, &mut st.scores);
+        st.load_scores().unwrap();
+        assert_eq!(
+            st.score_history(2)
+                .iter()
+                .map(|s| s.points.len())
+                .sum::<usize>(),
+            4
+        );
     }
 
     #[test]

@@ -47,6 +47,15 @@ pub async fn page(ctx: Ctx, Query(q): Query<EventsQuery>) -> Response {
             .is_some_and(|t| t.silenced.iter().any(|(r, s)| r == rule && s == subject))
     };
     let admin = ctx.me.is_admin();
+    // The key browsers subscribe with (1.23); none from an older control
+    // plane.
+    let push_key = match admin {
+        true => match ctx.call(AdminOp::PushKey).await {
+            Ok(AdminResponse::PushKey(k)) => Some(k),
+            _ => None,
+        },
+        false => None,
+    };
     let rows = events
         .iter()
         .rev()
@@ -90,6 +99,7 @@ pub async fn page(ctx: Ctx, Query(q): Query<EventsQuery>) -> Response {
             rows, l.t("No events.", "이벤트가 없습니다.")))
     };
     let bottom = html! {
+        @if let Some(key) = &push_key { (push_section(l, key)) }
         div class="cols" {
             section {
                 h2 { (l.t("Alert rules", "경보 규칙")) }
@@ -143,7 +153,8 @@ pub async fn page(ctx: Ctx, Query(q): Query<EventsQuery>) -> Response {
                     }
                 }
             }
-            section {
+            // Shown again when this browser turns notices on (1.23).
+            section #webhooks hx-get="/events" hx-select="#webhooks" hx-swap="outerHTML" hx-trigger="push-on from:body" {
                 h2 { (l.t("Webhooks", "웹훅")) }
                 @if alerts.webhooks.is_empty() { p class="empty" { (l.t("None yet.", "아직 없습니다.")) } }
                 ul class="plain" {
@@ -192,6 +203,79 @@ pub async fn page(ctx: Ctx, Query(q): Query<EventsQuery>) -> Response {
         Some(("5s", live)),
         bottom,
     )
+}
+
+/// "Notices on this device" (1.23): installs the dashboard's service
+/// worker, subscribes to push with the control plane's key and adds the
+/// subscription as a webhook (app.js does the browser's part).
+fn push_section(l: Lang, key: &str) -> Markup {
+    html! {
+        section #push data-push-key=(key)
+            data-msg-unsupported=(l.t("This browser cannot get push notices here: open the dashboard over HTTPS (a tunnel or --tls-cert) or on this machine. On an iPhone, add it to the Home Screen first (iOS 16.4 or later).",
+                                     "이 브라우저는 여기서 푸시 알림을 받을 수 없습니다. 대시보드를 HTTPS(터널이나 --tls-cert)나 이 PC에서 여세요. 아이폰은 먼저 홈 화면에 추가하세요(iOS 16.4 이상)."))
+            data-msg-working=(l.t("Asking the browser…", "브라우저에 요청하는 중…"))
+            data-msg-on=(l.t("Notices are on in this browser.", "이 브라우저에서 알림이 켜져 있습니다."))
+            data-msg-denied=(l.t("The browser blocked notifications for this site: allow them in its settings and try again.", "브라우저가 이 사이트의 알림을 막았습니다. 브라우저 설정에서 허용한 뒤 다시 누르세요."))
+            data-msg-failed=(l.t("Could not turn notices on.", "알림을 켜지 못했습니다.")) {
+            h2 { (l.t("Notices on this device", "이 기기로 알림 받기")) }
+            p class="dim" { (l.t(
+                "Alerts arrive as notifications on this phone or computer through the browser's push service, with no chat service. On a phone, install the dashboard first (Add to Home Screen), open it from there, and press the button. Each device is a webhook below; remove it there to stop.",
+                "경보가 브라우저의 푸시 서비스를 거쳐 이 휴대폰이나 PC에 알림으로 옵니다. 채팅 서비스가 필요 없습니다. 휴대폰은 먼저 대시보드를 설치(홈 화면에 추가)하고 거기서 연 뒤 버튼을 누르세요. 기기마다 아래 웹훅이 하나씩 생기며, 끄려면 거기서 지웁니다."
+            )) }
+            div class="row" {
+                label { (l.t("Name", "이름")) " " input name="name" value="phone" size="12" pattern="[a-z0-9._-]{1,64}"; }
+                button type="button" data-push-on { (l.t("Turn on notices on this device", "이 기기에서 알림 켜기")) }
+            }
+            p class="dim" data-push-state {}
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PushForm {
+    name: String,
+    endpoint: String,
+    p256dh: String,
+    auth: String,
+}
+
+/// Adds a browser's push subscription as a webhook and sends it a test
+/// notice (1.23).
+pub async fn push_subscribe(ctx: Ctx, headers: HeaderMap, Form(f): Form<PushForm>) -> Response {
+    let res = async {
+        let name = match f.name.trim() {
+            "" => "phone".to_string(),
+            n => n.to_string(),
+        };
+        let spec = WebhookSpec {
+            name: name.clone(),
+            url: pumasi_proto::monitor::PushTarget::url(
+                f.endpoint.trim(),
+                f.p256dh.trim(),
+                f.auth.trim(),
+            ),
+            format: WebhookFormat::WebPush,
+        };
+        spec.validate()?;
+        ctx.call(AdminOp::SetWebhook(Box::new(spec))).await?;
+        // A test notice right away, so the device shows it works.
+        let sent = ctx.call(AdminOp::TestWebhook { name: name.clone() }).await;
+        anyhow::Ok((name, sent.err()))
+    }
+    .await;
+    match res {
+        Ok((name, None)) => ctx.done(format!(
+            "{} {name}. {}",
+            ctx.t("Notices on: webhook", "알림을 켰습니다: 웹훅"),
+            ctx.t("A test notice is on its way.", "테스트 알림을 보냈습니다.")
+        )),
+        Ok((name, Some(e))) => ctx.done(format!(
+            "{} {name}. {} {e:#}",
+            ctx.t("Notices on: webhook", "알림을 켰습니다: 웹훅"),
+            ctx.t("The test notice failed:", "테스트 알림은 실패했습니다:")
+        )),
+        Err(e) => ctx.fail(e, hx(&headers)),
+    }
 }
 
 /// Sends a test alert to a webhook (1.6).

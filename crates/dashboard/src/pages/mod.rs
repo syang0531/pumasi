@@ -4,6 +4,7 @@
 
 pub mod access;
 pub mod accounts;
+pub mod checks;
 pub mod cu;
 pub mod events;
 pub mod jobs;
@@ -44,6 +45,11 @@ pub fn routes(uploads: axum::extract::DefaultBodyLimit) -> Router<St> {
         .route("/nodes/{node}/settings", post(nodes::settings))
         .route("/nodes/{node}/energy", post(nodes::energy))
         .route("/nodes/{node}/{action}", post(nodes::action))
+        .route("/checks", get(checks::page))
+        .route("/checks/policy", post(checks::save_policy))
+        .route("/checks/honeypots", post(checks::add))
+        .route("/checks/honeypots/{id}/remove", post(checks::remove))
+        .route("/checks/held/{account}/release", post(checks::release))
         .route("/jobs", get(jobs::list).post(jobs::submit).layer(uploads))
         .route("/jobs/new", get(jobs::new))
         .route("/jobs/{id}", get(jobs::detail))
@@ -84,7 +90,7 @@ pub fn routes(uploads: axum::extract::DefaultBodyLimit) -> Router<St> {
         )
         .route("/schedules/{name}/{action}", post(schedules::action))
         .route("/settings", get(settings::page))
-        .route("/settings/apply", post(settings::apply))
+        .route("/settings/apply", post(settings::apply).layer(uploads))
         .route(
             "/settings/secrets",
             get(settings::secrets_fragment).post(settings::secret),
@@ -100,7 +106,9 @@ pub fn routes(uploads: axum::extract::DefaultBodyLimit) -> Router<St> {
         .route("/events/silences", post(events::silence))
         .route("/events/silences/{id}/end", post(events::unsilence))
         .route("/events/webhooks/{name}/test", post(events::test_webhook))
+        .route("/events/push", post(events::push_subscribe))
         .route("/upgrade", get(upgrade::panel).post(upgrade::start))
+        .route("/upgrade/binaries", post(upgrade::upload).layer(uploads))
         .route("/upgrade/promote", post(upgrade::promote))
         .route("/upgrade/cancel", post(upgrade::cancel))
 }
@@ -212,6 +220,11 @@ impl Ctx {
                     meta name="viewport" content="width=device-width, initial-scale=1";
                     meta name="htmx-config" content=r#"{"includeIndicatorStyles":false,"allowEval":false,"allowScriptTags":false}"#;
                     title { (title) " · Pumasi" }
+                    // Installs as a phone app, which Web Push notices need on iOS (1.23).
+                    link rel="manifest" href="/manifest.webmanifest";
+                    meta name="theme-color" content="#2f6fde";
+                    link rel="icon" href="/static/icon.svg" type="image/svg+xml";
+                    link rel="apple-touch-icon" href="/static/icon-192.png";
                     link rel="stylesheet" href={"/static/app.css?v=" (v)};
                     script src={"/static/htmx.min.js?v=" (v)} defer {}
                     script src={"/static/app.js?v=" (v)} defer {}
@@ -320,6 +333,7 @@ pub enum Nav {
     None,
     Overview,
     Nodes,
+    Checks,
     Jobs,
     Storage,
     Cu,
@@ -343,6 +357,7 @@ impl Nav {
 const NAV: &[(Nav, &str, &str, &str)] = &[
     (Nav::Overview, "/", "Overview", "개요"),
     (Nav::Nodes, "/nodes", "Nodes", "노드"),
+    (Nav::Checks, "/checks", "Checks", "검사"),
     (Nav::Jobs, "/jobs", "Jobs", "작업"),
     (Nav::Storage, "/storage", "Storage", "저장소"),
     (Nav::Cu, "/cu", "CU", "CU"),
@@ -440,12 +455,21 @@ pub async fn events(
 
 /// The firing alerts, their messages in the page's language (1.15).
 pub async fn alerts(ctx: &Ctx) -> pumasi_proto::monitor::AlertsView {
-    // The true webhook formats from 1.22, else the older view.
-    let mut alerts = match ctx.call(AdminOp::AlertsFull).await {
+    // Every format this dashboard knows (1.23), else the true formats up
+    // to 1.22's, else the older view.
+    let mut alerts = match ctx
+        .call(AdminOp::AlertsKnown {
+            formats: pumasi_proto::monitor::WEBHOOK_FORMATS,
+        })
+        .await
+    {
         Ok(AdminResponse::Alerts(a)) => *a,
-        _ => match ctx.call(AdminOp::Alerts).await {
+        _ => match ctx.call(AdminOp::AlertsFull).await {
             Ok(AdminResponse::Alerts(a)) => *a,
-            _ => Default::default(),
+            _ => match ctx.call(AdminOp::Alerts).await {
+                Ok(AdminResponse::Alerts(a)) => *a,
+                _ => Default::default(),
+            },
         },
     };
     if ctx.l == Lang::Ko

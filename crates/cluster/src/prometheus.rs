@@ -18,7 +18,7 @@ use crate::{monitor::Delivery, server::Inner};
 /// Largest request head read.
 const MAX_HEAD: usize = 16 * 1024;
 /// Tries per webhook delivery and the waits between them.
-const RETRY_WAITS: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(10)];
+pub(crate) const RETRY_WAITS: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(10)];
 
 /// Serves `/metrics` (and `/healthz`) until the task is aborted.
 pub(crate) async fn serve(inner: Arc<Inner>, listener: TcpListener, token: Option<String>) {
@@ -158,6 +158,10 @@ pub(crate) async fn send(d: &Delivery) -> Result<(), String> {
             let (root, _) = crate::monitor::ntfy_target(&d.url);
             let (root, auth) = split_userinfo(&root);
             post(&root, &d.body, auth).await
+        }
+        WebhookFormat::WebPush => {
+            let urgent = d.subject.contains("firing");
+            crate::webpush::send(&d.url, d.vapid.as_deref(), &d.body, urgent).await
         }
         _ => post(&d.url, &d.body, None).await,
     }

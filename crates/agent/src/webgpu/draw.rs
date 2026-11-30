@@ -1315,6 +1315,20 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
             Resp::Fail(m) => {
                 assert!(!features.contains(&"timestamp-query".to_string()), "{m}");
                 assert!(m.contains("timestamp-query"), "{m}");
+                // Refused before dispatching: run it untimed so the
+                // buffer is filled (GPUs without timestamps, such as the
+                // macOS runners' paravirtual one).
+                value(
+                    &mut c,
+                    Req::Dispatch {
+                        shader: fill,
+                        bufs: vec![buf],
+                        x: 16,
+                        y: 1,
+                        z: 1,
+                    },
+                );
+                value(&mut c, Req::Wait);
             }
             other => panic!("{other:?} with {features:?}"),
         }

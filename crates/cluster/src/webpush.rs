@@ -26,7 +26,7 @@ use data_encoding::BASE64URL_NOPAD;
 use pumasi_proto::monitor::PushTarget;
 use ring::{
     aead, agreement, hkdf,
-    rand::{SecureRandom, SystemRandom},
+    rand::SystemRandom,
     signature::{self, EcdsaKeyPair, KeyPair},
 };
 
@@ -162,8 +162,10 @@ pub fn encrypt(target: &PushTarget, plaintext: &[u8]) -> Result<Vec<u8>> {
         "a push notice holds at most {MAX_PLAINTEXT} bytes"
     );
     let rng = SystemRandom::new();
-    let mut salt = [0u8; 16];
-    rng.fill(&mut salt).map_err(|_| anyhow!("no randomness"))?;
+    // A fresh random salt for every notice (RFC 8188).
+    let salt: [u8; 16] = ring::rand::generate(&rng)
+        .map_err(|_| anyhow!("no randomness"))?
+        .expose();
     let eph = agreement::EphemeralPrivateKey::generate(&agreement::ECDH_P256, &rng)
         .map_err(|_| anyhow!("cannot make an ECDH key"))?;
     let as_public = eph
@@ -310,8 +312,7 @@ mod tests {
         let rng = SystemRandom::new();
         let ua = agreement::EphemeralPrivateKey::generate(&agreement::ECDH_P256, &rng).unwrap();
         let ua_public = ua.compute_public_key().unwrap().as_ref().to_vec();
-        let mut auth = [0u8; 16];
-        rng.fill(&mut auth).unwrap();
+        let auth: [u8; 16] = ring::rand::generate(&rng).unwrap().expose();
         let url = PushTarget::url(
             "https://push.example.com/send/abc",
             &BASE64URL_NOPAD.encode(&ua_public),

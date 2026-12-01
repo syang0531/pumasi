@@ -69,7 +69,7 @@ machines.
 | 41 | 1.25 | GPUs: built-in GPU honeypots, what each task uses, GPU health | done |
 | 42 | 1.26 | File store: datasets as folders on your machine, retention, sharing between accounts | done |
 | 43 | 1.27 | Windows and Docker networks: allow lists for Docker, an agent without administrator, service logs | done |
-| 44 | 1.28 | Operations and supply chain: leadership transfer, signed releases, upgrades across protocols | planned |
+| 44 | 1.28 | Operations and supply chain: leadership transfer, signed releases, upgrades across protocols | done |
 | 45 | 1.29 | Providers: honeypots without a pattern, deposits, the confidential tier's leftovers | planned |
 | 18 | | Hub (Madang): provider discovery, latency probes, trust scores, cross-group CU ledger | on hold |
 | 19 | | Buying CU with won through the hub (Toss Payments) | on hold |
@@ -1301,6 +1301,37 @@ moved, passes cargo-deny without the chrono exceptions, and gets a
 wildcard certificate from Pebble over DNS-01. By hand: the owner sets the
 release key secret (one `gh` command) and upgrades the home cluster from
 the dashboard while the leader hands over.
+
+Done in 1.28.0 ([release notes](releases/v1.28.0.md),
+[details](architecture.md#phase-44-leadership-transfer-signed-releases-upgrades-across-protocols-128)).
+What differs from the plan: nothing in the stored state needed moving;
+openraft 0.10 reads 1.27's log, vote and snapshots as they are (a test
+opens a 1.27 store), and the replica messages keep 1.27's layout so the
+two talk during a rolling upgrade, with leadership transfer as a message
+of its own (pre-vote stays off, as 0.9 had none). A protocol-changing
+rollout needs the control plane's own binary in it, not a flag, and it
+cannot start with canaries; the agents wait in the rollout as "waiting"
+until a control plane that speaks the protocol leads. The release
+signature is not TUF: one Ed25519 signature over a small JSON document
+(tag, `SHA256SUMS` digest, issued, expires after 45 days) as
+`release.json`, re-signed weekly for the newest release by a scheduled
+workflow, and a `keys.json` signed by a trusted key adds keys for
+rotation. Signatures are made with `openssl` in CI (the key is a PKCS#8
+PEM file `pumasi release keygen` writes), `install.sh` checks them with
+`openssl` or an installed pumasi, and `install.ps1` only with an
+installed pumasi, because Windows PowerShell has no Ed25519; a first
+install on Windows relies on HTTPS and `SHA256SUMS`, as before. Tickets
+follow the cluster through a new `Replicas` call: the CLI rewrites the
+ticket file it read at most every 10 minutes, the dashboard every 5.
+chrono stays in the tree through iroh-blobs, tokio-rustls-acme and
+dcap-qvl (openraft 0.10 no longer pulls it), so only the chrono-tz
+exception went; chrono's stays with a new reason. SCIM gives access by
+counting the groups it pushed at sign-in and by making personal accounts
+(`submitter:@user`) when people are provisioned; it still creates no
+ticket, since a ticket is a secret nobody would receive. DNS-01 talks
+to Cloudflare's API and sends RFC 2136 updates with a hand-written TSIG
+(HMAC-SHA256) signer; the Pebble test uses stand-ins for both. The
+dashboard has no step-down button (the CLI and the API do it).
 
 ## 45. Providers: honeypots without a pattern, deposits, the confidential tier's leftovers (1.29)
 

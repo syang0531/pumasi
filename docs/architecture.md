@@ -2960,8 +2960,9 @@ It implements what Entra ID and Okta send: `GET` with `eq` filters
 joined by `and`, paging, `POST`, `PUT`, `PATCH` (case-insensitive ops,
 Entra's `"False"` strings, Okta's path-less values, `emails[type eq
 "work"].value`, `members[value eq "id"]`) and `DELETE`, plus the
-discovery documents. Unknown attributes are ignored. SCIM never grants
-access; it only takes it away:
+discovery documents. Unknown attributes are ignored. Until 1.28 SCIM
+never granted access, only took it away (1.28 counts its groups at
+sign-in and makes personal accounts, see phase 44):
 
 - a user set inactive or deleted has every access ticket named after
   them revoked (`sso:` plus the lower-case `userName` or any e-mail,
@@ -4973,6 +4974,182 @@ with `eventcreate` (which registers the source the first time, as an
 administrator): started (1), stopped (2), upgraded (3), rolled back (4,
 a warning), failed (5, an error) and restarting with new settings (6).
 
+## Phase 44: leadership transfer, signed releases, upgrades across protocols (1.28)
+
+Release 1.28 moves the control plane to openraft 0.10 and uses its
+leadership transfer, lets a rollout change the agent protocol, signs
+releases, keeps saved tickets following the replicas, replaces chrono
+with jiff, gives SCIM a way to grant access, and adds ACME DNS-01. The
+agent protocol stays 14 (minor 16) and the stored layout 7.
+
+### openraft 0.10, and talking to 1.27
+
+`cluster/src/ha.rs` implements 0.10's storage traits on the same redb
+tables: `RaftLogStorage` (with `truncate_after`, and appends acknowledged
+through `IOFlushed` after the commit) and `RaftStateMachine` (one write
+transaction per batch of applied entries, responders answered after it
+commits). The entries, vote, membership, log ids and snapshot metadata
+encode as in 0.9 (postcard), so a 1.27 store opens unchanged; the test
+`stored_state_from_1_27_opens` writes one with openraft 0.9 (a
+dev-dependency) and reads it back.
+
+Replicas speak the 0.9 wire layout. The network uses the
+`openraft-legacy` crate's v1 `RaftNetwork` (whole snapshots in chunks,
+as 0.9 sent them) through its adapter; `RaftReq::Vote` carries a
+`VoteV1 { vote, last_log_id }` mirror of 0.9's vote request, because
+0.10's has a `leadership_transfer_from` field that would shift postcard's
+positional encoding, and responses carry errors as strings, since the
+error types differ between the versions (the `Ok` sides are unchanged).
+Pre-vote stays off (0.9 had none). New variants go at the end:
+`TransferLeader` and `VoteTransfer` (a vote request that says it comes
+from a transfer), which only 1.28 replicas send. The test
+`raft_messages_cross_versions` encodes each message with one version's
+types and decodes it with the other's, both ways.
+
+`Shared::step_down` picks a target (`Ha::transfer_target`: the voting
+follower with the highest matched index seen in the last 3 s, or the one
+`--to` names by id prefix), sets `stepping_down` so the lead loop does
+not take the services back when it sees itself lead for a moment, calls
+`trigger().transfer_leader`, and waits up to 10 s for another replica to
+lead. If it fails while this replica still leads, the services restart
+(writes made during the attempt were turned away). `may_restart` calls
+it for a leader whose turn has come in a rolling upgrade (more than one
+member), so the replica restarts as a follower; `AdminOp::HaStepDown`
+and `pumasi ha step-down [--to ID]` call it by hand. `compact()` now
+triggers the snapshot again every 3 s until one covers the applied
+index: 0.10 ignores a trigger while a snapshot is being built.
+
+### Upgrades across a protocol change
+
+`State` has a `protocol` (the agent protocol it speaks: `PROTOCOL_VERSION`,
+or a stand-in from `ClusterConfig::protocol` in tests). `start_rollout`
+refuses an older protocol without `--force` as before, and takes a newer
+one when the rollout has a binary for the control plane's own target
+(`Target::host()`) at that protocol or newer, without canaries.
+`waits_for_control_plane` is true for a node whose release speaks a newer
+protocol than the control plane: `drive_rollout` neither offers it nor
+drains for it, its state stays `Waiting`, and `agents_settled` (which the
+replicas' turns wait for) leaves it out. The replicas then restart into
+the new binary one at a time and the leader last, handing over; once a
+replica that speaks the new protocol leads, the agents' releases are no
+longer newer than it and the rollout carries on. The hello check accepts
+agents from `MIN_AGENT_PROTOCOL` up to the protocol spoken, so the old
+agents reconnect to the new control plane. The e2e test
+`a_newer_protocol_upgrades_the_control_plane_first` starts the control
+plane again with `protocol = PROTOCOL_VERSION + 1` and watches the agent
+upgrade only then. The CLI and the dashboard leave a newer protocol to
+the control plane to judge.
+
+### Signed releases
+
+`proto/src/signing.rs` defines the documents and their checks; see
+[release-signatures.md](release-signatures.md) for the operator's side.
+
+- `release.json` is `{"signed": BASE64(payload), "signatures": [{"key":
+  HEX, "sig": BASE64}]}` around a payload `{"type": "pumasi-release",
+  "tag", "sums_sha256", "issued_unix", "expires_unix"}`. Signing the
+  payload's bytes as they are, rather than a canonical JSON form, means
+  any JSON library reads it and nothing needs to be canonicalized. The
+  signed message is `pumasi/signed/v1\0` followed by those bytes.
+- `keys.json` has the same wrapper around `{"type": "pumasi-keys",
+  "keys": [HEX...], "expires_unix"}`; signed by a trusted key and not
+  expired, it adds its keys to the trusted set (rotation: the old key
+  signs the new one, and the new key signs releases from then on).
+- `check_release` needs a signature by a trusted key on the release
+  payload, the payload's tag to be the release asked for, its digest to
+  be that of the `SHA256SUMS` downloaded, and, when the newest release
+  is wanted (`fresh`), an expiry in the future. Expiry is not checked
+  for a named tag: an old release asked for by name is still that
+  release.
+
+The trusted keys are built in: `proto/build.rs` reads
+`PUMASI_RELEASE_PUBKEY` (hex, comma-separated) and passes them to the
+crate as `PUMASI_RELEASE_KEYS`; `builtin_keys()` parses them, and
+`ClusterConfig::release_keys` defaults to them. An empty set (a build
+without a key) takes releases unsigned, as before. `latest::fetch_release`
+reads `release.json` and `keys.json` (404 means absent) after
+`SHA256SUMS` and checks before any binary is fetched.
+
+The release workflow's `key` job derives the public key from the
+`PUMASI_RELEASE_KEY` secret with `openssl`; the build jobs bake it in;
+`publish` fills it into `install.sh` and `install.ps1`
+(`@PUMASI_RELEASE_PUBKEY@`), signs with `scripts/sign-release.sh`
+(openssl only: `pkeyutl -sign -rawin` on the domain-separated payload),
+attaches `keys.json` when `release/keys.json` is committed, and verifies
+the result with the Linux binary it just built (`pumasi release verify`).
+`resign.yml` runs weekly and signs the newest release's `release.json`
+again with a fresh expiry, only when it was signed. `install.sh` checks
+with an installed pumasi's `release verify` when there is one, else with
+`openssl` (the DER public key is the fixed 12-byte prefix and the key),
+else says it could not; `install.ps1` checks only with an installed
+pumasi. `scripts/ci/signed-install.sh` and a Windows CI step exercise
+both with a throwaway key.
+
+### Tickets that follow the cluster
+
+`AdminOp::Replicas` (any ticket) answers what a ticket made now would
+name (`ticket_addrs`). `AdminClient::follow_replicas` asks it, puts those
+addresses first in its own candidate list (keeping the others last), and
+returns the ticket with them when they differ. The CLI's `connect_admin`
+calls it when the ticket came from a file other than the local control
+plane's own and the file was last checked over 10 minutes ago, and
+rewrites the file (write, then rename; rewritten even when unchanged, so
+its time says when it was checked). `pumasi ui` does the same for its
+ticket file, and the dashboard's backend asks every 5 minutes so its
+reconnects go to the replicas where they are. Agents already received
+`ToAgent::Replicas`; they now store that list in place of the old one,
+so replicas that left are dropped.
+
+### jiff
+
+Cron schedules (`Cron::next_after`) walk a `jiff::civil::DateTime` and
+turn each candidate into an instant with `earliest`, which skips a
+daylight saving gap and takes the first of a fold, as chrono's
+`earliest()` did; time zones come from `jiff::tz::TimeZone::get` with
+the database built in (`tzdb-bundle-always`), so a scratch container
+without `/usr/share/zoneinfo` still knows `Asia/Seoul`. `parse_until`
+reads instants with an offset through jiff's ISO 8601 parser and local
+times through `TimeZone::system()`. The rest (energy days, HTTP and S3
+dates, log stamps) are format changes.
+
+### SCIM gives access
+
+`State::with_scim` adds to a signing-in identity the names (display
+name, id, external id) of the SCIM groups an active provisioned person
+matching it is in, before `role_for`. A rule's submitter account may be
+`@user` (`PERSONAL_ACCOUNT`): `resolve_role` replaces it with the
+person's own account, made on first use by `personal_account`: the name
+without its prefix and domain, lower-cased, other characters as `-`, at
+most 26 characters, with `-2`, `-3`... when an account or another person
+has it. The map from person (`sso:<userName>` for provisioned people,
+else the ticket name) to account is kept in the meta record
+`personal_accounts`, replicated like any write. `save_user` and
+`save_group` call `scim_provision` for the people they touch, which makes
+the account as soon as a rule gives one. `AdminOp::ScimAccess` (admins)
+lists the role each provisioned person gets now. Since group membership
+pushed over SCIM now grants roles, a leaked SCIM token is worth more
+than before (threat model).
+
+### ACME DNS-01
+
+`dashboard/src/acme_dns.rs` adds `Challenge::Dns` with two providers.
+Cloudflare: the zone is the longest parent of the record name that
+`GET /zones?name=` finds for the token, records are added with `POST
+/zones/{id}/dns_records` and removed by id. RFC 2136: an UPDATE message
+(opcode 5; zone section with the zone's SOA, one update record: class IN
+with a TTL of 60 to add, class NONE and TTL 0 to delete that one record)
+signed with TSIG HMAC-SHA256 (RFC 8945: the MAC over the message and the
+TSIG variables, then the TSIG record appended), sent over UDP with
+retries, and the answer's response code checked. Records go at
+`_acme-challenge.<name>` (a wildcard's base name), with the value
+base64url(SHA-256(token.thumbprint)); a name and its wildcard put two
+records under one name, both kept. Every answer is put in place before
+the CA is asked to look, after `--acme-dns-wait`, and removed when the
+order ends however it ends. A wildcard name requires DNS-01. The Pebble
+test runs stand-ins: an axum Cloudflare API and a UDP server that checks
+the TSIG MAC, both writing into pebble-challtestsrv, whose DNS Pebble
+queries.
+
 ## Not yet
 
 - Remote API: ACME has no DNS-01 (no wildcard certificates) and no
@@ -5035,9 +5212,9 @@ a warning), failed (5, an error) and restarting with new settings (6).
 - Roadmap: phases 20 to 38 are done and 39 to 45 (1.23 to 1.29) are
   planned ([roadmap.md](roadmap.md));
   phases 18 and 19 (the hub and buying CU) are on hold.
-- Phase 17 leftovers: SCIM takes access away but never creates it
-  (people still appear when they first sign in), filters support only
-  `eq` and `and`, no SAML (1.2 added the
+- Phase 17 leftovers: SCIM makes personal accounts and its groups count
+  at sign-in (1.28), but it makes no tickets (people still get one when
+  they sign in), filters support only `eq` and `and`, no SAML (1.2 added the
   control plane's service installer, `pumasi service install cluster`). 1.0 was tagged after a green
   long-checks run on the tagged commit. The internal security review is done (threat
   model, "Internal review for 1.0"); no third-party audit yet.
@@ -5046,14 +5223,20 @@ a warning), failed (5, an error) and restarting with new settings (6).
   SignPath Foundation approves the project (both unchanged in 1.27). The
   user agent (1.27) starts only at sign-in and may flash a console window
   then.
-- The control plane upgrades itself only within one agent protocol (a
-  protocol change still needs it upgraded by hand first), and the leader
-  steps down by restarting (openraft 0.9 has no leadership transfer).
+- Upgrades across an agent protocol change (1.28) need the control
+  plane's own binary in the rollout and no canaries; a leader that cannot
+  hand leadership over (no up-to-date follower answers) still restarts
+  and lets the others elect one.
+- Release signatures (1.28) start with the first release built after the
+  owner sets `PUMASI_RELEASE_KEY`; `install.ps1` checks them only with an
+  installed pumasi 1.28 or newer; they are one Ed25519 signature, not
+  TUF's roles and thresholds.
 - High availability: followers answer jobs only while they are active
   or ended within ten minutes of a leader that saw them (older jobs and
   task output come from the leader), and metrics history only while they
-  are in step; a replica that moved updates its address itself, but
-  tickets made before still list the old one.
+  are in step; a replica that moved updates its address itself, and
+  saved tickets follow it (1.28) once the CLI or dashboard that keeps
+  them talks to the cluster; a ticket pasted somewhere else does not.
 - CU cannot be bought or exchanged, and there is no platform fee; both
   belong to the hub.
 - Result checks: honeypots catch a provider that is often wrong, not one

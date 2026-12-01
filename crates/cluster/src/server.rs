@@ -235,7 +235,8 @@ impl Shared {
         if res.is_err() && ha.is_leader() {
             // Writes made during the attempt were turned away: start the
             // services again rather than keep a term that lost them.
-            if let Some(inner) = self.active.write().unwrap().take() {
+            let taken = self.active.write().unwrap().take();
+            if let Some(inner) = taken {
                 inner.stop();
             }
         }

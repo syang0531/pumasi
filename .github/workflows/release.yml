@@ -8,7 +8,7 @@ name: Release
 #
 # Signed releases (1.28): once the repository secret PUMASI_RELEASE_KEY
 # holds the project's Ed25519 release key (`pumasi release keygen`, see
-# docs/signing.md), every binary is built trusting its public key, the
+# docs/release-signatures.md), every binary is built trusting its public key, the
 # release carries release.json (SHA256SUMS signed, with the tag and an
 # expiry) and the install scripts check it. resign.yml signs the newest
 # release again every week. Without the secret, releases stay unsigned.
@@ -325,7 +325,7 @@ jobs:
           (cd dist && sha256sum pumasi-* install.sh install.ps1 > SHA256SUMS && cat SHA256SUMS)
       # release.json: SHA256SUMS signed with the release key, for this tag
       # (pull requests sign a stand-in tag), with keys.json when the key
-      # was replaced (release/keys.json, docs/signing.md).
+      # was replaced (release/keys.json, docs/release-signatures.md).
       - name: Sign the release
         if: needs.key.outputs.pubkey != ''
         env:

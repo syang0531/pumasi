@@ -301,7 +301,7 @@ impl RaftLogStorage<C> for LogStore {
             }
         };
         Ok(LogState {
-            last_purged_log_id: purged.clone(),
+            last_purged_log_id: purged,
             last_log_id: last.or(purged),
         })
     }
@@ -479,7 +479,7 @@ impl RaftStateMachine<C> for StateMachine {
                     EntryPayload::Normal(req) => store::apply_ops(&tx, &req.0)
                         .map_err(|err| io_err(format!("apply {}: {err:#}", e.log_id)))?,
                     EntryPayload::Membership(m) => {
-                        membership = Some(StoredMembership::new(Some(e.log_id.clone()), m));
+                        membership = Some(StoredMembership::new(Some(e.log_id), m));
                     }
                 }
                 last = Some(e.log_id);

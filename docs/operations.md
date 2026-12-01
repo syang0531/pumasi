@@ -250,9 +250,20 @@ What it changes:
   (by its display name, id or external id), or in a group that is
   deleted, has their sessions ended; their next sign-in gets the role
   the rules give them then.
-- SCIM never creates access by itself: people still need a rule, and
-  sign in as before. Every change is in the audit log as `scim.*` with
-  the token's label.
+- Since 1.28 SCIM also gives access: the groups it pushed count at
+  sign-in, so someone in a group a rule names gets that role even when
+  the ID token lists no groups (Entra ID often leaves them out, or
+  sends none past 200). People still need a rule, and they get a
+  ticket when they sign in.
+- `pumasi sso map group:Research submitter:@user` (1.28) gives each
+  person an account of their own, named after them (`alice-kim` for
+  Alice.Kim@example.com, `-2` when taken), made as soon as SCIM
+  provisions them, so CU and quotas can be set before they first sign
+  in. Without SCIM it is made at their first sign-in. A deprovisioned
+  person's account stays (it may hold CU).
+- `pumasi sso scim status` shows the role each person gets now. Every
+  change is in the audit log as `scim.*` with the token's label, and a
+  personal account's creation as `account.personal`.
 
 Tokens are kept as hashes; a wrong token answers 401 and counts toward
 the address's failed attempts. Filters support `eq` joined by `and`,
@@ -264,12 +275,14 @@ which is what the providers send.
 2. `pumasi backup` (step 4).
 3. Roll out from the admin's machine: `pumasi upgrade latest --wait`
    (the control plane downloads the release and checks it against its
-   SHA256SUMS), or with binaries you downloaded,
+   SHA256SUMS and, since 1.28, the release signature:
+   [release-signatures.md](release-signatures.md)), or with binaries you downloaded,
    `pumasi upgrade rollout pumasi-linux-x86_64 pumasi-macos-aarch64 pumasi-windows-x86_64.exe --wait`.
    The agents go first. Then the control plane (1.13): each replica
    installs the binary for its platform, followers restart one at a time
    with the leader's leave and only while a majority stays up, and the
-   leader restarts last. Each new binary is on trial: if it does not
+   leader restarts last; since 1.28 it first hands leadership to an
+   up-to-date follower, so nothing waits for an election. Each new binary is on trial: if it does not
    become healthy within 5 minutes (or keeps crashing), the previous one
    is put back and `pumasi upgrade status` says why. The database is
    migrated in place on first open; there is no way back to an older
@@ -278,11 +291,12 @@ which is what the providers send.
 4. Dashboards restart into the new binary by themselves: one sharing
    the binary with the control plane follows it, and one alone on its
    machine installs the rollout's binary itself.
-5. By hand only when the release notes say so: a newer agent protocol
-   (the rollout refuses it without `--force`), or replicas from before
-   1.13. Then replace the control plane's binary and restart it first,
-   followers one at a time (`pumasi ha status` shows who leads), then
-   the leader, before rolling out.
+5. A newer agent protocol (1.28): the rollout takes it when it has the
+   control plane's own binary (`upgrade latest` includes it), upgrades
+   the replicas first while the agents wait, and then the agents. By
+   hand only for replicas from before 1.13: replace the control plane's
+   binary and restart it first, followers one at a time (`pumasi ha
+   status` shows who leads), then the leader, before rolling out.
 
 ## 4. Back up and restore
 
@@ -410,7 +424,11 @@ reach the cluster any more.
 `pumasi ha invite` on the running control plane gives a ticket for a
 replica; run `pumasi cluster replica <TICKET> --bind 0.0.0.0:7480` on each
 new machine (3 or 5 in total), then make new join and admin tickets so
-they list every replica. Watch `pumasi ha status`. Since 1.8 a write to
+they list every replica (since 1.28 tickets the CLI and dashboards keep
+in files follow the replicas by themselves; only tickets pasted
+elsewhere need making again). Watch `pumasi ha status`. To take the
+leader down for maintenance, `pumasi ha step-down [--to ID]` (1.28)
+hands leadership to another replica first. Since 1.8 a write to
 the file store is acknowledged once the replicas have it too (they also
 catch up every 30 seconds), and release binaries uploaded for a rollout
 are copied to every replica, so a failover loses neither.

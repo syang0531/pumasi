@@ -1,7 +1,7 @@
 //! `pumasi release` (1.28): the project's release key, signing a release's
 //! `SHA256SUMS`, and checking a downloaded release (the install scripts
 //! use `verify` when an older pumasi is already installed). See
-//! `pumasi_proto::signing` and docs/signing.md.
+//! `pumasi_proto::signing` and docs/release-signatures.md.
 
 use std::path::{Path, PathBuf};
 

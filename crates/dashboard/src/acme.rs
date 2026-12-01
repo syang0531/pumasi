@@ -379,23 +379,13 @@ impl Acme {
                             if asked.contains(auth_url) {
                                 continue;
                             }
-                            let auth = match retry_nonce(|| account.auth(cc, auth_url)).await {
-                                Ok(a) => a,
-                                Err(e) => return Err(anyhow::Error::from(e)),
-                            };
+                            let auth = retry_nonce(|| account.auth(cc, auth_url)).await?;
                             match auth.status {
                                 AuthStatus::Valid => {}
                                 AuthStatus::Pending => {
-                                    match self.prepare(&account, &auth, &thumbprint).await {
-                                        Ok(url) => ready.push(url),
-                                        Err(e) => return Err(anyhow::Error::from(e)),
-                                    }
+                                    ready.push(self.prepare(&account, &auth, &thumbprint).await?);
                                 }
-                                _ => {
-                                    if let Err(e) = break_invalid(&auth) {
-                                        return Err(anyhow::Error::from(e));
-                                    }
-                                }
+                                _ => break_invalid(&auth)?,
                             }
                             asked.push(auth_url.clone());
                         }
@@ -405,9 +395,7 @@ impl Acme {
                             tokio::time::sleep(dns.wait).await;
                         }
                         for url in ready {
-                            if let Err(e) = retry_nonce(|| account.challenge(cc, &url)).await {
-                                return Err(anyhow::Error::from(e));
-                            }
+                            retry_nonce(|| account.challenge(cc, &url)).await?;
                         }
                     }
                     OrderStatus::Ready => {
@@ -437,10 +425,7 @@ impl Acme {
                 }
                 tokio::time::sleep(wait).await;
                 wait = (wait * 2).min(Duration::from_secs(3));
-                order = match retry_nonce(|| account.order(cc, &url)).await {
-                    Ok(o) => o,
-                    Err(e) => return Err(anyhow::Error::from(e)),
-                };
+                order = retry_nonce(|| account.order(cc, &url)).await?;
             }
         }
         .await;

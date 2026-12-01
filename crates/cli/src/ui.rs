@@ -274,6 +274,26 @@ pub async fn run_until(
     // A newer binary installed over this one: restart into it (signed-in
     // browsers sign in again).
     let stop = crate::follow::until_stop(shutdown, follow, |_| async { Ok(()) });
+    // The ticket file it started from follows the replicas too (1.28).
+    let follow_file = async {
+        let path = match &source {
+            crate::TicketSource::File(p) if *p != home.join("cluster").join(pumasi_cluster::ADMIN_TICKET_FILE) => p.clone(),
+            _ => return std::future::pending::<std::convert::Infallible>().await,
+        };
+        loop {
+            tokio::time::sleep(crate::FOLLOW_EVERY).await;
+            let Ok(ticket) = std::fs::read_to_string(&path)
+                .map_err(anyhow::Error::from)
+                .and_then(|t| t.parse::<pumasi_proto::ticket::AdminTicket>())
+            else {
+                continue;
+            };
+            if let Ok(client) = AdminClient::connect(&ticket, net).await {
+                crate::follow_ticket_file(&client, &ticket, &path).await;
+                client.close().await;
+            }
+        }
+    };
     let install = async {
         match &own_exe {
             Some(exe) => install_rollout_binary(home, &ticket_for_install, net, exe).await,
@@ -283,6 +303,7 @@ pub async fn run_until(
     tokio::select! {
         r = ui.wait() => r?,
         never = install => match never {},
+        never = follow_file => match never {},
         stop = stop => {
             if let crate::follow::Stop::Upgrade { version, exe } = stop {
                 eprintln!("restarting the dashboard into pumasi {version}");

@@ -1515,6 +1515,10 @@ pub enum AdminOp {
     HaStepDown {
         to: Option<String>,
     },
+    /// The control plane's addresses as a ticket names them now
+    /// ([`AdminResponse::Replicas`]), for any ticket: the CLI, dashboards
+    /// and the API rewrite the tickets they keep when the replicas change.
+    Replicas,
 }
 
 /// The longest [`AdminOp::JobWait`] and [`AdminOp::LogsWait`] (1.19):
@@ -1971,6 +1975,12 @@ pub enum AdminResponse {
     GpuHealth(Box<crate::gpuwatch::GpuHealthView>),
     // 1.26 from here.
     StoreSettings(Box<crate::datasets::StoreSettingsView>),
+    // 1.28 from here.
+    /// What a ticket made now would name ([`AdminOp::Replicas`]).
+    Replicas {
+        cluster: iroh::EndpointAddr,
+        replicas: Vec<iroh::EndpointAddr>,
+    },
 }
 
 /// One task of a job: the node it ran on by name, and how long each part

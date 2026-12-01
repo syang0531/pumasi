@@ -81,6 +81,13 @@ impl Backend {
         self.client(secret).await?.receipts(id).await
     }
 
+    /// Asks where the control plane replicas are now (1.28), so the next
+    /// reconnect tries them first. Returns the ticket naming them when they
+    /// changed.
+    pub async fn follow_replicas(&self) -> Result<Option<AdminTicket>> {
+        self.base().await?.follow_replicas(&self.ticket).await
+    }
+
     /// A read a follower may answer ([`AdminClient::read`]).
     pub async fn read(&self, secret: Secret, op: AdminOp) -> Result<AdminResponse> {
         self.client(secret).await?.read(op).await

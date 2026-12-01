@@ -67,6 +67,7 @@ fn op_name(op: &AdminOp) -> &'static str {
         SetWebhook(_) | RemoveWebhook { .. } => "change webhooks",
         TestWebhook { .. } => "test webhooks",
         HaStatus => "read the control plane replicas",
+        Replicas => "read the control plane addresses",
         HaInvite { .. } | HaRemove { .. } | HaStepDown { .. } => {
             "change the control plane replicas"
         }
@@ -227,6 +228,7 @@ pub fn admit(st: &State, caller: &Caller, op: AdminOp) -> Result<AdminOp> {
             | PushKey
             | GpuHealth
             | StoreSettings { .. }
+            | Replicas
             | HaStatus => Ok(op),
             other => Err(denied(caller, &other)),
         },
@@ -411,6 +413,7 @@ fn submitter(st: &State, caller: &Caller, account: &str, op: AdminOp) -> Result<
         | Resources
         | Schedules
         | WhoAmI
+        | Replicas
         | Confidential
         | Canary
         | StoreList { .. }

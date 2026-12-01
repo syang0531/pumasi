@@ -3541,6 +3541,10 @@ async fn handle_store_admin(
             }
             .await
         }
+        AdminOp::Replicas => {
+            let (cluster, replicas) = inner.ticket_addrs();
+            Ok(AdminResponse::Replicas { cluster, replicas })
+        }
         AdminOp::Backup { offset } => {
             async {
                 let (bytes, digest) = backup_bytes(&inner.shared, offset == 0).await?;
@@ -4216,7 +4220,35 @@ impl AdminClient {
         })
     }
 
-    /// The cluster's id (its key), whichever replica answers.
+    /// Asks the control plane where its replicas are now (1.28) and tries
+    /// them first from then on. Returns `ticket` naming them when that
+    /// differs from what it names, for whoever keeps the ticket to store in
+    /// its place: a ticket follows the cluster as replicas come, go and
+    /// move.
+    pub async fn follow_replicas(&self, ticket: &AdminTicket) -> Result<Option<AdminTicket>> {
+        let AdminResponse::Replicas { cluster, replicas } = self.call(AdminOp::Replicas).await?
+        else {
+            anyhow::bail!("unexpected answer to Replicas");
+        };
+        {
+            let mut known = self.candidates.lock().unwrap();
+            let mut next = pumasi_proto::ticket::candidates(&cluster, &replicas);
+            // The ones it no longer names last, in case this answer is old.
+            for old in known.iter() {
+                if !next.iter().any(|n| n.id == old.id) {
+                    next.push(old.clone());
+                }
+            }
+            *known = next;
+        }
+        let fresh = AdminTicket {
+            cluster,
+            secret: ticket.secret,
+            replicas,
+        };
+        Ok((fresh.cluster != ticket.cluster || fresh.replicas != ticket.replicas).then_some(fresh))
+    }
+
     /// The replica the main connection is to now.
     pub fn connected_to(&self) -> iroh::EndpointId {
         self.conn().remote_id()

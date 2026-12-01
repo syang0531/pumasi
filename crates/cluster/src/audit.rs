@@ -718,6 +718,7 @@ pub fn describe(op: &AdminOp) -> Option<(&'static str, String, String)> {
         | Logs { .. }
         | Alerts
         | HaStatus
+        | Replicas
         | Confidential
         | Audit { .. }
         | AuditVerify

@@ -2856,9 +2856,18 @@ mod tests {
             parse_until("2026-12-01T09:00:00+09:00").unwrap(),
             utc("2026-12-01 00:00")
         );
-        assert_eq!(parse_until("2026-12-01T09:00Z").unwrap(), utc("2026-12-01 09:00"));
-        assert_eq!(parse_until("2026-12-01 09:00+0900").unwrap(), utc("2026-12-01 00:00"));
-        assert_eq!(parse_until("2026-12-01 09:00+09").unwrap(), utc("2026-12-01 00:00"));
+        assert_eq!(
+            parse_until("2026-12-01T09:00Z").unwrap(),
+            utc("2026-12-01 09:00")
+        );
+        assert_eq!(
+            parse_until("2026-12-01 09:00+0900").unwrap(),
+            utc("2026-12-01 00:00")
+        );
+        assert_eq!(
+            parse_until("2026-12-01 09:00+09").unwrap(),
+            utc("2026-12-01 00:00")
+        );
         for local in ["2026-12-01", "2026-12-01 09:00", "2026-12-01T09:00:30.5"] {
             assert!(parse_until(local).is_ok(), "{local}");
         }

@@ -384,7 +384,10 @@ mod tests {
         // A tampered SHA256SUMS.
         let m = meta(&k, "v1.28.0", sums, NOW);
         let e = check_release(&check(&trusted, "v1.28.0", b"evil"), Some(&m), None).unwrap_err();
-        assert!(format!("{e:#}").contains("not the one that was signed"), "{e:#}");
+        assert!(
+            format!("{e:#}").contains("not the one that was signed"),
+            "{e:#}"
+        );
         // An old release served under a new tag.
         let m = meta(&k, "v1.27.0", sums, NOW);
         let e = check_release(&check(&trusted, "v1.28.0", sums), Some(&m), None).unwrap_err();
@@ -427,16 +430,12 @@ mod tests {
         let forged = Signed::sign(&KeyList::new(&[pk(&new)], NOW + 86_400), &[&new])
             .to_json()
             .into_bytes();
-        assert!(
-            check_release(&check(&trusted, "v1.30.0", sums), Some(&m), Some(&forged)).is_err()
-        );
+        assert!(check_release(&check(&trusted, "v1.30.0", sums), Some(&m), Some(&forged)).is_err());
         // An expired list adds nothing.
         let stale = Signed::sign(&KeyList::new(&[pk(&new)], NOW - 1), &[&old])
             .to_json()
             .into_bytes();
-        assert!(
-            check_release(&check(&trusted, "v1.30.0", sums), Some(&m), Some(&stale)).is_err()
-        );
+        assert!(check_release(&check(&trusted, "v1.30.0", sums), Some(&m), Some(&stale)).is_err());
     }
 
     #[test]
@@ -449,6 +448,9 @@ mod tests {
             k.to_bytes()
         );
         assert!(parse_secret("nonsense").is_err());
-        assert_eq!(parse_keys(&format!("{}, ", key_hex(&pk(&k)))).unwrap(), vec![pk(&k)]);
+        assert_eq!(
+            parse_keys(&format!("{}, ", key_hex(&pk(&k)))).unwrap(),
+            vec![pk(&k)]
+        );
     }
 }

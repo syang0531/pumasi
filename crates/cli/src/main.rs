@@ -3420,14 +3420,15 @@ async fn follow_ticket_file(client: &AdminClient, ticket: &AdminTicket, path: &P
     if checked_lately {
         return;
     }
-    let next = match tokio::time::timeout(Duration::from_secs(3), client.follow_replicas(ticket)).await {
-        Ok(Ok(next)) => next,
-        Ok(Err(e)) => {
-            tracing::debug!("could not ask for the control plane replicas: {e:#}");
-            return;
-        }
-        Err(_) => return,
-    };
+    let next =
+        match tokio::time::timeout(Duration::from_secs(3), client.follow_replicas(ticket)).await {
+            Ok(Ok(next)) => next,
+            Ok(Err(e)) => {
+                tracing::debug!("could not ask for the control plane replicas: {e:#}");
+                return;
+            }
+            Err(_) => return,
+        };
     if let Err(e) = rewrite_ticket(path, next.as_ref().unwrap_or(ticket)) {
         tracing::debug!("could not update {}: {e:#}", path.display());
     } else if next.is_some() {

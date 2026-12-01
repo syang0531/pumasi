@@ -36,6 +36,8 @@ rustls.workspace = true
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 # Certificates from Let's Encrypt or another ACME server (`--acme`, 1.19).
 tokio-rustls-acme = { version = "0.9", default-features = false }
+# DNS-01 through Cloudflare's API (1.28).
+reqwest.workspace = true
 rcgen.workspace = true
 ring.workspace = true
 x509-cert.workspace = true

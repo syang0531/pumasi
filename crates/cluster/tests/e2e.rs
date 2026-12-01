@@ -3304,10 +3304,16 @@ async fn a_newer_protocol_upgrades_the_control_plane_first() {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert_eq!(own.expect("the control plane has its binary").file.sha256, file.sha256);
+    assert_eq!(
+        own.expect("the control plane has its binary").file.sha256,
+        file.sha256
+    );
     cluster.may_restart(version).await.unwrap();
     tokio::time::sleep(Duration::from_secs(2)).await;
-    assert!(!run.handle.is_finished(), "the agent upgraded before the control plane");
+    assert!(
+        !run.handle.is_finished(),
+        "the agent upgraded before the control plane"
+    );
     assert_eq!(std::fs::read(&exe).unwrap(), old);
     let n = wait_upgrade_state(&client, &id, |_| true).await;
     assert_eq!(n.state, UpgradeState::Waiting);
@@ -4150,9 +4156,15 @@ async fn upgrade_latest_checks_release_signatures() {
             f.insert(format!("{t}/SHA256SUMS"), sums.clone());
             f.insert(format!("{t}/{asset}"), good.clone());
         }
-        f.insert(format!("{wrong_key}/release.json"), signed(&other_key, &wrong_key, now));
+        f.insert(
+            format!("{wrong_key}/release.json"),
+            signed(&other_key, &wrong_key, now),
+        );
         // The signature of an older release, served as this one.
-        f.insert(format!("{replayed}/release.json"), signed(&release_key, "v1.0.0", now));
+        f.insert(
+            format!("{replayed}/release.json"),
+            signed(&release_key, "v1.0.0", now),
+        );
         // The newest release, signed long ago and not since.
         f.insert(
             format!("{tag}/release.json"),

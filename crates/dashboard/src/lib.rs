@@ -16,6 +16,7 @@
 
 mod accounts;
 pub mod acme;
+pub mod acme_dns;
 mod api;
 mod auth;
 mod backend;

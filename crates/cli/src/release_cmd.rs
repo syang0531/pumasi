@@ -84,9 +84,12 @@ pub struct KeyArg {
 impl KeyArg {
     fn load(&self) -> Result<iroh::SecretKey> {
         let text = match (&self.key, &self.key_env) {
-            (Some(p), _) => std::fs::read_to_string(p)
-                .with_context(|| format!("read {}", p.display()))?,
-            (None, Some(var)) => std::env::var(var).with_context(|| format!("${var} is not set"))?,
+            (Some(p), _) => {
+                std::fs::read_to_string(p).with_context(|| format!("read {}", p.display()))?
+            }
+            (None, Some(var)) => {
+                std::env::var(var).with_context(|| format!("${var} is not set"))?
+            }
             (None, None) => bail!("name the signing key with --key FILE or --key-env VAR"),
         };
         signing::parse_secret(&text)
@@ -140,8 +143,7 @@ pub fn run(cmd: ReleaseCmd) -> Result<i32> {
             out,
         } => {
             let key = key.load()?;
-            let bytes =
-                std::fs::read(&sums).with_context(|| format!("read {}", sums.display()))?;
+            let bytes = std::fs::read(&sums).with_context(|| format!("read {}", sums.display()))?;
             ensure!(
                 !parse_sha256sums(&String::from_utf8_lossy(&bytes)).is_empty(),
                 "{} lists no files",

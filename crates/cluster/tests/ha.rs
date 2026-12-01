@@ -1062,7 +1062,10 @@ async fn replicas_upgrade_one_at_a_time() {
     .await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
     eventually(60, "the leader's turn", || a.may_restart(&version)).await;
-    assert!(!a.is_leader(), "the leader did not hand over before restarting");
+    assert!(
+        !a.is_leader(),
+        "the leader did not hand over before restarting"
+    );
     eventually(10, "a follower took over", || async {
         if b.is_leader() || c.is_leader() {
             Ok(())

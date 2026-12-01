@@ -48,8 +48,8 @@ use futures::TryStreamExt;
 use iroh::{Endpoint, EndpointAddr, EndpointId, endpoint::Connection};
 use openraft::{
     AnyError, ChangeMembers, Config, EntryPayload, LogState, OptionalSend, Raft, RaftLogReader,
-    RaftMetrics, RaftNetworkFactory, RaftSnapshotBuilder, ServerState,
-    Snapshot, SnapshotMeta, SnapshotPolicy, StoredMembership,
+    RaftMetrics, RaftNetworkFactory, RaftSnapshotBuilder, ServerState, Snapshot, SnapshotMeta,
+    SnapshotPolicy, StoredMembership,
     async_runtime::WatchReceiver,
     errors::{ChangeMembershipError, ClientWriteError, RPCError, RaftError, Unreachable},
     network::RPCOption,
@@ -58,7 +58,9 @@ use openraft::{
         VoteResponse,
     },
     storage::{EntryResponder, IOFlushed, RaftLogStorage, RaftStateMachine},
-    type_config::alias::{EntryOf, LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf},
+    type_config::alias::{
+        EntryOf, LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf,
+    },
 };
 use openraft_legacy::network_v1::{
     Adapter, AppendEntriesResponse, ChunkedSnapshotReceiver, InstallSnapshotError,
@@ -354,8 +356,7 @@ impl RaftLogStorage<C> for LogStore {
         let tx = self.db.begin_write().map_err(io_err)?;
         {
             let mut t = tx.open_table(LOG).map_err(io_err)?;
-            t.retain_in(..=log_id.index, |_, _| false)
-                .map_err(io_err)?;
+            t.retain_in(..=log_id.index, |_, _| false).map_err(io_err)?;
             tx.open_table(LOG_META)
                 .map_err(io_err)?
                 .insert(PURGED, enc(&Some(log_id)).as_slice())
@@ -538,9 +539,7 @@ impl RaftStateMachine<C> for StateMachine {
         .map_err(io_err)?
     }
 
-    async fn get_current_snapshot(
-        &mut self,
-    ) -> Result<Option<RaftSnapshot>, io::Error> {
+    async fn get_current_snapshot(&mut self) -> Result<Option<RaftSnapshot>, io::Error> {
         let path = self.dir.join(SNAPSHOT_FILE);
         let bytes = match std::fs::read(&path) {
             Ok(b) => b,
@@ -844,7 +843,10 @@ impl RaftNetwork<C> for Peer {
         req: TransferLeaderRequest<C>,
         option: RPCOption,
     ) -> Result<TransferLeaderResponse<C>, RPCError<C>> {
-        match self.rpc(RaftReq::TransferLeader(req), option.hard_ttl()).await {
+        match self
+            .rpc(RaftReq::TransferLeader(req), option.hard_ttl())
+            .await
+        {
             Ok(RaftResp::TransferLeader(r)) => r.map_err(unreachable),
             Ok(other) => Err(unreachable(unexpected(other))),
             Err(e) => Err(unreachable(format!(
@@ -1077,7 +1079,12 @@ impl Ha {
     /// so a new replica starts from the snapshot (needed right after
     /// replication is turned on: the state from before is in no entry).
     pub async fn compact(&self) -> Result<()> {
-        let applied = self.metrics().last_applied.as_ref().map(|l| l.index).unwrap_or(0);
+        let applied = self
+            .metrics()
+            .last_applied
+            .as_ref()
+            .map(|l| l.index)
+            .unwrap_or(0);
         let mut m = self.raft.metrics();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         // openraft ignores the trigger while a snapshot is being built (one
@@ -2147,10 +2154,7 @@ mod tests {
         #[derive(Debug, Serialize, Deserialize)]
         pub enum RaftResp {
             Append(
-                Result<
-                    openraft09::raft::AppendEntriesResponse<N>,
-                    openraft09::error::RaftError<N>,
-                >,
+                Result<openraft09::raft::AppendEntriesResponse<N>, openraft09::error::RaftError<N>>,
             ),
             Vote(Result<openraft09::raft::VoteResponse<N>, openraft09::error::RaftError<N>>),
             Snapshot(
@@ -2180,8 +2184,7 @@ mod tests {
 
     fn members() -> (BTreeSet<u64>, BTreeMap<u64, Replica>) {
         let key = iroh::SecretKey::from_bytes(&[7; 32]);
-        let addr = EndpointAddr::new(key.public())
-            .with_ip_addr("192.0.2.1:4433".parse().unwrap());
+        let addr = EndpointAddr::new(key.public()).with_ip_addr("192.0.2.1:4433".parse().unwrap());
         let mut nodes = BTreeMap::new();
         nodes.insert(1, Replica { addr: Some(addr) });
         nodes.insert(2, Replica::default());
@@ -2245,7 +2248,10 @@ mod tests {
         let old::RaftReq::Append(back) = old else {
             panic!("not an append")
         };
-        assert_eq!(format!("{:?}", back.entries), format!("{:?}", old_entries()));
+        assert_eq!(
+            format!("{:?}", back.entries),
+            format!("{:?}", old_entries())
+        );
         assert_eq!(back.vote, old_vote(1));
 
         // Votes both ways.
@@ -2280,11 +2286,12 @@ mod tests {
         let answers = || {
             [
                 (openraft09::raft::AppendEntriesResponse::Success, "Success"),
-                (openraft09::raft::AppendEntriesResponse::Conflict, "Conflict"),
                 (
-                    openraft09::raft::AppendEntriesResponse::PartialSuccess(Some(old_log_id(
-                        6, 1,
-                    ))),
+                    openraft09::raft::AppendEntriesResponse::Conflict,
+                    "Conflict",
+                ),
+                (
+                    openraft09::raft::AppendEntriesResponse::PartialSuccess(Some(old_log_id(6, 1))),
                     "PartialSuccess",
                 ),
                 (
@@ -2294,8 +2301,7 @@ mod tests {
             ]
         };
         for ((old, want), (again, _)) in answers().into_iter().zip(answers()) {
-            let RaftResp::Append(Ok(new)) = roundtrip(&old::RaftResp::Append(Ok(again)))
-            else {
+            let RaftResp::Append(Ok(new)) = roundtrip(&old::RaftResp::Append(Ok(again))) else {
                 panic!("not an append answer")
             };
             assert!(format!("{new:?}").starts_with(want), "{new:?}");

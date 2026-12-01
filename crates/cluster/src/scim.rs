@@ -762,10 +762,7 @@ impl State {
             .into_iter()
             .map(|g| (g.id.clone(), g))
             .collect();
-        self.scim.personal = self
-            .store
-            .meta_record(PERSONAL_META)?
-            .unwrap_or_default();
+        self.scim.personal = self.store.meta_record(PERSONAL_META)?.unwrap_or_default();
         Ok(())
     }
 
@@ -848,7 +845,8 @@ impl State {
         }
         self.ensure_account(&name)?;
         self.scim.personal.insert(key.to_string(), name.clone());
-        self.store.put_meta_record(PERSONAL_META, &self.scim.personal)?;
+        self.store
+            .put_meta_record(PERSONAL_META, &self.scim.personal)?;
         self.audit(
             &Actor::system(),
             "account.personal",
@@ -909,12 +907,7 @@ impl State {
                     .map(|r| match r {
                         AccessRole::Submitter { account } if account == PERSONAL_ACCOUNT => {
                             AccessRole::Submitter {
-                                account: self
-                                    .scim
-                                    .personal
-                                    .get(&key)
-                                    .cloned()
-                                    .unwrap_or(account),
+                                account: self.scim.personal.get(&key).cloned().unwrap_or(account),
                             }
                         }
                         other => other,
@@ -2079,7 +2072,10 @@ mod state_tests {
         assert_eq!(personal_base("ldap:j_doe"), "j_doe");
         assert_eq!(personal_base("sso:--@x"), "user");
         assert_eq!(personal_base("sso:김철수@example.com"), "user");
-        assert_eq!(personal_base(&format!("sso:{}@x", "a".repeat(40))).len(), 26);
+        assert_eq!(
+            personal_base(&format!("sso:{}@x", "a".repeat(40))).len(),
+            26
+        );
     }
 
     #[test]

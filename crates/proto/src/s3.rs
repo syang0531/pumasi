@@ -99,7 +99,12 @@ pub fn check_string_to_sign(
 /// `20130524T000000Z` as Unix seconds.
 pub fn parse_amz_date(s: &str) -> Option<i64> {
     let dt = jiff::civil::DateTime::strptime("%Y%m%dT%H%M%SZ", s).ok()?;
-    Some(dt.to_zoned_datetime(jiff::tz::TimeZone::UTC).ok()?.timestamp().as_second())
+    Some(
+        dt.to_zoned_datetime(jiff::tz::TimeZone::UTC)
+            .ok()?
+            .timestamp()
+            .as_second(),
+    )
 }
 
 #[cfg(test)]

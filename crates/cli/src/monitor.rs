@@ -178,8 +178,12 @@ pub(crate) fn local_time(unix: u64, with_date: bool) -> String {
     match jiff::Timestamp::from_second(unix as i64) {
         Ok(t) => {
             let t = t.to_zoned_datetime(jiff::tz::TimeZone::system());
-            t.strftime(if with_date { "%Y-%m-%d %H:%M:%S" } else { "%H:%M:%S" })
-                .to_string()
+            t.strftime(if with_date {
+                "%Y-%m-%d %H:%M:%S"
+            } else {
+                "%H:%M:%S"
+            })
+            .to_string()
         }
         Err(_) => unix.to_string(),
     }

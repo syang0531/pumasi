@@ -260,11 +260,9 @@ impl State {
     /// this control plane: the control plane goes first, and the agents
     /// wait for a leader that speaks it (1.28).
     pub fn control_plane_first(&self) -> bool {
-        self.rollout.as_ref().is_some_and(|r| {
-            r.releases
-                .iter()
-                .any(|r| r.file().protocol > self.protocol)
-        })
+        self.rollout
+            .as_ref()
+            .is_some_and(|r| r.releases.iter().any(|r| r.file().protocol > self.protocol))
     }
 
     /// No agent draining for or installing the rollout, and none waiting

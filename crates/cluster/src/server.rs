@@ -951,8 +951,11 @@ impl Cluster {
             }
             if let Some(ha) = self.shared.ha() {
                 // Give the last writes a moment to commit.
-                let _ = tokio::time::timeout(Duration::from_secs(2), ha.raft.ensure_linearizable(openraft::ReadPolicy::ReadIndex))
-                    .await;
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    ha.raft.ensure_linearizable(openraft::ReadPolicy::ReadIndex),
+                )
+                .await;
             }
             drop(inner);
         }
@@ -1045,9 +1048,12 @@ async fn lead(shared: Arc<Shared>, ha: Arc<Ha>) {
             // the others elect a new one: confirm it with a heartbeat
             // round to a majority.
             last_check = Some(Instant::now());
-            let ok = tokio::time::timeout(Duration::from_secs(1), ha.raft.get_read_log_id(openraft::ReadPolicy::ReadIndex))
-                .await
-                .is_ok_and(|r| r.is_ok());
+            let ok = tokio::time::timeout(
+                Duration::from_secs(1),
+                ha.raft.get_read_log_id(openraft::ReadPolicy::ReadIndex),
+            )
+            .await
+            .is_ok_and(|r| r.is_ok());
             if ok {
                 last_quorum = Instant::now();
             }
@@ -1085,8 +1091,11 @@ async fn lead(shared: Arc<Shared>, ha: Arc<Ha>) {
             (true, None) => {
                 // Everything committed must be applied before the state
                 // machine loads.
-                match tokio::time::timeout(Duration::from_secs(10), ha.raft.ensure_linearizable(openraft::ReadPolicy::ReadIndex))
-                    .await
+                match tokio::time::timeout(
+                    Duration::from_secs(10),
+                    ha.raft.ensure_linearizable(openraft::ReadPolicy::ReadIndex),
+                )
+                .await
                 {
                     Ok(Ok(_)) => {
                         // Replicating before the state loads: loading

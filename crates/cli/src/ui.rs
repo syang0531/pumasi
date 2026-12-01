@@ -71,13 +71,27 @@ pub struct UiArgs {
     #[arg(long, requires = "acme")]
     acme_ca: Option<PathBuf>,
     /// How to prove the name: `tls-alpn-01` (on the dashboard's HTTPS
-    /// port) or `http-01` (on a plain HTTP listener that also sends
-    /// browsers to HTTPS).
+    /// port), `http-01` (on a plain HTTP listener that also sends
+    /// browsers to HTTPS) or `dns-01` (a TXT record through `--acme-dns`;
+    /// the only one for a wildcard such as `--acme '*.example.com'`).
     #[arg(long, default_value = "tls-alpn-01", requires = "acme")]
     acme_challenge: pumasi_dashboard::acme::Challenge,
     /// Where the `http-01` listener binds.
     #[arg(long, default_value = "0.0.0.0:80", requires = "acme")]
     acme_http_listen: SocketAddr,
+    /// Where `dns-01` puts its TXT records: `cloudflare` (an API token
+    /// with Zone.DNS:Edit in CLOUDFLARE_API_TOKEN) or
+    /// `rfc2136://SERVER[:PORT]` (a dynamic update signed with the TSIG
+    /// key in PUMASI_ACME_TSIG as NAME:BASE64SECRET, HMAC-SHA256).
+    #[arg(long, requires = "acme")]
+    acme_dns: Option<String>,
+    /// The zone `rfc2136://` updates (example.com).
+    #[arg(long, requires = "acme_dns")]
+    acme_dns_zone: Option<String>,
+    /// How long to wait after adding the records before the CA looks, for
+    /// the zone's other servers to catch up.
+    #[arg(long, default_value = "15s", requires = "acme_dns")]
+    acme_dns_wait: String,
     /// A header with the client's address, trusted only on connections
     /// from this machine (a tunnel or reverse proxy here) and from
     /// `--trusted-proxy` addresses, for limiting failed sign-ins per
@@ -160,8 +174,27 @@ pub async fn run_until(
                 directory,
                 ca: args.acme_ca.clone(),
                 cache: pumasi_dashboard::acme::default_cache(home),
-                challenge: args.acme_challenge,
+                // `--acme-dns` means DNS-01.
+                challenge: if args.acme_dns.is_some() {
+                    pumasi_dashboard::acme::Challenge::Dns
+                } else {
+                    args.acme_challenge
+                },
                 http_listen: args.acme_http_listen,
+                dns: match &args.acme_dns {
+                    None => None,
+                    Some(spec) => Some(pumasi_dashboard::acme_dns::DnsSettings {
+                        provider: pumasi_dashboard::acme_dns::DnsProvider::parse(
+                            spec,
+                            std::env::var("CLOUDFLARE_API_TOKEN").ok(),
+                            args.acme_dns_zone.clone(),
+                            std::env::var("PUMASI_ACME_TSIG").ok(),
+                        )?,
+                        wait: std::time::Duration::from_millis(crate::parse_duration_ms(
+                            &args.acme_dns_wait,
+                        )?),
+                    }),
+                },
             },
         )?)
     };
@@ -277,7 +310,11 @@ pub async fn run_until(
     // The ticket file it started from follows the replicas too (1.28).
     let follow_file = async {
         let path = match &source {
-            crate::TicketSource::File(p) if *p != home.join("cluster").join(pumasi_cluster::ADMIN_TICKET_FILE) => p.clone(),
+            crate::TicketSource::File(p)
+                if *p != home.join("cluster").join(pumasi_cluster::ADMIN_TICKET_FILE) =>
+            {
+                p.clone()
+            }
             _ => return std::future::pending::<std::convert::Infallible>().await,
         };
         loop {

@@ -1032,6 +1032,7 @@ pub async fn apply(
     spec.prune = prune;
     let caps = std::mem::take(&mut spec.job_caps);
     let energy = std::mem::take(&mut spec.energy);
+    let datasets = std::mem::take(&mut spec.datasets);
     let client = connect_admin(home, admin).await?;
     let applied = async {
         let AdminResponse::Applied(mut changes) = client.call(AdminOp::apply(spec)).await? else {
@@ -1109,6 +1110,42 @@ pub async fn apply(
                         .await
                         .with_context(|| format!("node {node}"))?;
                 }
+            }
+        }
+        // Dataset retention, cache caps and shares (1.26) go on their own
+        // too, one dataset at a time.
+        for (name, want) in datasets {
+            let cur = match client
+                .call(AdminOp::StoreSettings {
+                    name: Some(name.clone()),
+                })
+                .await
+            {
+                Ok(AdminResponse::StoreSettings(v)) => v
+                    .datasets
+                    .into_iter()
+                    .next()
+                    .map(|d| d.settings)
+                    .unwrap_or_default(),
+                Ok(_) => bail!("unexpected response"),
+                Err(e) => {
+                    return Err(e.context(
+                        "the file sets dataset retention, cache caps or shares, which this control plane does not have (they came in 1.26)",
+                    ));
+                }
+            };
+            let Some(patch) = want.patch(&cur) else {
+                continue;
+            };
+            changes.push(format!("dataset {name}: {}", patch.describe()));
+            if !dry_run {
+                client
+                    .call(AdminOp::SetStoreSettings {
+                        name: Some(name.clone()),
+                        patch: Box::new(patch),
+                    })
+                    .await
+                    .with_context(|| format!("dataset {name}"))?;
             }
         }
         anyhow::Ok(changes)

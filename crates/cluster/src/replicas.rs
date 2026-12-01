@@ -1052,7 +1052,7 @@ impl State {
         if let Some(b) = base
             && b != view.version
         {
-            if self.store.s3_version(name)? == Some(b) {
+            if self.store.s3_version(name)? == Some(b) && !self.is_pinned(name, b) {
                 let _ = self.remove_datasets(name, Some(b));
             }
             self.store.put_s3_version(name, view.version)?;

@@ -1853,3 +1853,202 @@ async fn two_dashboards_share_limits_and_scim() {
     agent_task.abort();
     let _ = cluster.shutdown().await;
 }
+
+fn basic(user: &str, pass: &str) -> String {
+    format!(
+        "Basic {}",
+        data_encoding::BASE64.encode(format!("{user}:{pass}").as_bytes())
+    )
+}
+
+/// 1.26: WebDAV at `/dav` signs in with a ticket as the password, makes
+/// datasets of folders and versions of writes, and keeps out an account
+/// a dataset is not shared with; the JSON API sets retention, pins and
+/// shares, and the dataset's page shows them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn webdav_and_dataset_settings() {
+    let (cluster, agent_task) = start_cluster().await;
+    let admin = cluster.admin_ticket();
+    let ui = api_dashboard(admin.clone()).await;
+    let addr = ui.addr();
+    let me = basic("admin", &admin.to_string());
+    let auth = || vec![("Authorization", me.clone())];
+
+    // Without credentials: asked for them.
+    let r = request(addr, "PROPFIND", "/dav/", &[("Depth", "1".into())], b"").await;
+    assert_eq!(r.status, 401);
+    assert!(r.header("www-authenticate").unwrap().contains("Basic"));
+    let r = request(
+        addr,
+        "PROPFIND",
+        "/dav/",
+        &[("Authorization", basic("admin", "wrong"))],
+        b"",
+    )
+    .await;
+    assert_eq!(r.status, 401);
+    let r = request(addr, "OPTIONS", "/dav/", &auth(), b"").await;
+    assert!(r.header("dav").unwrap().contains('2'), "{:?}", r.headers);
+
+    // A folder is a dataset; a file in it, a version.
+    assert_eq!(
+        request(addr, "MKCOL", "/dav/notes", &auth(), b"")
+            .await
+            .status,
+        201
+    );
+    let r = request(addr, "PUT", "/dav/notes/a%20b.txt", &auth(), b"hello").await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    assert_eq!(
+        request(addr, "MKCOL", "/dav/notes/sub", &auth(), b"")
+            .await
+            .status,
+        201
+    );
+    assert_eq!(
+        request(addr, "PUT", "/dav/notes/sub/c.txt", &auth(), b"second")
+            .await
+            .status,
+        201
+    );
+    let r = request(addr, "GET", "/dav/notes/a%20b.txt", &auth(), b"").await;
+    assert_eq!((r.status, r.text().as_str()), (200, "hello"));
+    let mut h = auth();
+    h.push(("Depth", "1".into()));
+    let r = request(addr, "PROPFIND", "/dav/notes/", &h, b"").await;
+    assert_eq!(r.status, 207);
+    let t = r.text();
+    assert!(
+        t.contains("/dav/notes/a%20b.txt") && t.contains("/dav/notes/sub/"),
+        "{t}"
+    );
+    let mut h = auth();
+    h.push((
+        "Destination",
+        format!("http://127.0.0.1:{}/dav/notes/b.txt", addr.port()),
+    ));
+    assert_eq!(
+        request(addr, "MOVE", "/dav/notes/a%20b.txt", &h, b"")
+            .await
+            .status,
+        201
+    );
+    let r = request(
+        addr,
+        "GET",
+        "/api/v1/datasets?name=notes",
+        &[("Authorization", format!("Bearer {admin}"))],
+        b"",
+    )
+    .await;
+    let versions = r.json();
+    let latest = versions.as_array().unwrap().last().unwrap().clone();
+    assert_eq!(latest["files"], 2, "{latest}");
+
+    // Another account sees nothing of it until it is shared.
+    let bob = match pumasi_cluster::AdminClient::connect(&admin, NetMode::Local)
+        .await
+        .unwrap()
+        .call(pumasi_proto::msg::AdminOp::CreateAccess {
+            name: "bob".into(),
+            role: pumasi_proto::manage::AccessRole::Submitter {
+                account: "bob".into(),
+            },
+            ttl_secs: None,
+        })
+        .await
+        .unwrap()
+    {
+        pumasi_proto::msg::AdminResponse::AccessTicket { ticket, .. } => ticket,
+        other => panic!("{other:?}"),
+    };
+    let bob_auth = vec![("Authorization", basic("bob", &bob))];
+    let r = request(addr, "GET", "/dav/notes/b.txt", &bob_auth, b"").await;
+    assert!(
+        r.status == 403 || r.status == 404,
+        "{} {}",
+        r.status,
+        r.text()
+    );
+    let r = request(addr, "PUT", "/dav/notes/x.txt", &bob_auth, b"no").await;
+    assert!(
+        r.status == 403 || r.status == 404,
+        "{} {}",
+        r.status,
+        r.text()
+    );
+
+    // The API: share with bob, keep three versions, pin the latest.
+    let bearer = vec![
+        ("Authorization", format!("Bearer {admin}")),
+        ("Content-Type", "application/json".into()),
+    ];
+    let v = latest["version"].as_u64().unwrap();
+    let body = serde_json::json!({
+        "keep": "3",
+        "share": [{"account": "bob"}],
+        "pin": [v],
+        "cache": "1G",
+    });
+    let r = request(
+        addr,
+        "PATCH",
+        "/api/v1/datasets/notes/settings",
+        &bearer,
+        body.to_string().as_bytes(),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let s = &r.json()["datasets"][0];
+    assert_eq!(s["keep"]["versions"], 3, "{s}");
+    assert_eq!(s["settings"]["pinned"][0], v);
+    assert_eq!(s["settings"]["cache"], 1u64 << 30);
+    let r = request(
+        addr,
+        "PATCH",
+        "/api/v1/datasets/notes/settings",
+        &bearer,
+        br#"{"nope": 1}"#,
+    )
+    .await;
+    assert_eq!(r.status, 400);
+    let r = request(
+        addr,
+        "POST",
+        "/api/v1/storage/prune?dry_run=true",
+        &bearer,
+        b"",
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let r = request(
+        addr,
+        "PUT",
+        "/api/v1/storage/images",
+        &bearer,
+        br#"{"max_images": 8, "days": 3}"#,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(r.json()["images"]["max_images"], 8);
+
+    // Shared to read: bob reads, still cannot write.
+    let r = request(addr, "GET", "/dav/notes/b.txt", &bob_auth, b"").await;
+    assert_eq!((r.status, r.text().as_str()), (200, "hello"));
+    let r = request(addr, "PUT", "/dav/notes/x.txt", &bob_auth, b"no").await;
+    assert_eq!(r.status, 403, "{}", r.text());
+    let r = request(
+        addr,
+        "GET",
+        "/api/v1/storage/settings",
+        &[("Authorization", format!("Bearer {bob}"))],
+        b"",
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(r.json()["datasets"][0]["owner"], "owner");
+
+    drop(ui);
+    agent_task.abort();
+    cluster.shutdown().await.unwrap();
+}

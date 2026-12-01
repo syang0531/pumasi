@@ -173,6 +173,11 @@ const NODE_ENERGY: TableDefinition<&str, &[u8]> = TableDefinition::new("node_ene
 const ENERGY_DAYS: TableDefinition<(&str, i32), &[u8]> = TableDefinition::new("energy_days");
 /// Key: (node id, UTC day number). Its score each hour (1.23).
 const SCORE_DAYS: TableDefinition<(&str, i32), &[u8]> = TableDefinition::new("score_days");
+/// Key: dataset name ("" for the cluster's defaults). Its retention, cache
+/// cap, pins and shares (1.26).
+const DS_SETTINGS: TableDefinition<&str, &[u8]> = TableDefinition::new("ds_settings");
+/// How the control plane keeps the private images it pulled (1.26).
+pub const IMAGE_CACHE_META: &str = "image_cache";
 /// The control plane's VAPID key for Web Push (1.23), PKCS#8.
 pub const VAPID_META: &str = "vapid";
 
@@ -262,7 +267,8 @@ macro_rules! tables {
             SCHEDULE_MORE,
             NODE_ENERGY,
             ENERGY_DAYS,
-            SCORE_DAYS
+            SCORE_DAYS,
+            DS_SETTINGS
         )
     };
 }
@@ -703,6 +709,7 @@ impl Store {
         tx.open_table(NODE_ENERGY)?;
         tx.open_table(ENERGY_DAYS)?;
         tx.open_table(SCORE_DAYS)?;
+        tx.open_table(DS_SETTINGS)?;
         let schema = {
             let mut meta = tx.open_table(META)?;
             let stored = meta.get(SCHEMA_META)?.map(|v| v.value().to_vec());
@@ -1801,6 +1808,30 @@ impl Store {
         match factor {
             Some(f) => b.put(DS_REPLICATION, name, f),
             None => b.del(DS_REPLICATION, name),
+        }
+        self.commit(b)
+    }
+
+    /// Every dataset's settings (1.26), the defaults under "".
+    pub fn ds_settings(&self) -> Result<Vec<(String, pumasi_proto::datasets::DatasetSettings)>> {
+        let tx = self.read()?;
+        let mut out = Vec::new();
+        for row in tx.open_table(DS_SETTINGS)?.iter()? {
+            let (k, v) = row?;
+            out.push((k.value().to_string(), dec(v.value())?));
+        }
+        Ok(out)
+    }
+
+    pub fn put_ds_settings(
+        &self,
+        name: &str,
+        s: Option<&pumasi_proto::datasets::DatasetSettings>,
+    ) -> Result<()> {
+        let mut b = Batch::default();
+        match s {
+            Some(s) => b.put(DS_SETTINGS, name, enc(s).as_slice()),
+            None => b.del(DS_SETTINGS, name),
         }
         self.commit(b)
     }

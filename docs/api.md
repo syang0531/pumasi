@@ -800,6 +800,54 @@ curl -fsS -X POST -H "Authorization: Bearer $PUMASI_ADMIN_TICKET" -H 'Content-Ty
 <!-- ci: curl -fsS -X POST -H "Authorization: Bearer $PUMASI_ADMIN_TICKET" -H 'Content-Type: application/json' -d '"Verify"' "$PUMASI_URL/api/v1/op" | jq -e 'any(.runs[]; .node_name == "node-a" and .executor == "wasm") and (.gpu_runs | type) == "array"' -->
 <!-- ci: test "$(curl -sS -X POST -H "Authorization: Bearer $PUMASI_TICKET" -H 'Content-Type: application/json' -d '{"executor": "wasm", "gpu": true}' -o /dev/null -w '%{http_code}' "$PUMASI_URL/api/v1/nodes/node-a/honeypot")" != 200 -->
 
+### Datasets as folders, retention and sharing (1.26)
+
+The same server serves the store over WebDAV at `/dav`: HTTP Basic with
+any user name and a ticket as the password (or an S3 key's id and
+secret). A folder at the top is a dataset, a file written in it a new
+version (`pumasi store mount` prints how to map it on each OS):
+
+```sh
+curl -fsS -X MKCOL -u "lab:$PUMASI_TICKET" "$PUMASI_URL/dav/notes"
+curl -fsS -T ticker.wasm -u "lab:$PUMASI_TICKET" "$PUMASI_URL/dav/notes/ticker.wasm"
+curl -fsS -X PROPFIND -H 'Depth: 1' -u "lab:$PUMASI_TICKET" "$PUMASI_URL/dav/notes/"
+```
+<!-- ci: curl -fsS -X PROPFIND -H 'Depth: 1' -u "lab:$PUMASI_TICKET" "$PUMASI_URL/dav/notes/" | grep -q '/dav/notes/ticker.wasm' -->
+
+A dataset's settings: retention (`keep`: `{"versions": 5, "days": 90}`
+or the CLI's text such as `"5,90d"`; `null` for the cluster's default),
+pinned versions, the accounts it is shared with (`write` lets them add
+versions, stored and billed as the owner's) and its cap in each node's
+cache. Only the fields sent change; the owner or an admin sends them:
+
+```sh
+curl -fsS -X PATCH -H "Authorization: Bearer $PUMASI_TICKET" -H 'Content-Type: application/json' \
+  -d '{"keep": {"versions": 5, "days": 90}, "share": [{"account": "partner"}], "cache": "10G"}' \
+  "$PUMASI_URL/api/v1/datasets/notes/settings"
+```
+<!-- ci: curl -fsS -H "Authorization: Bearer $PUMASI_TICKET" "$PUMASI_URL/api/v1/datasets/notes/settings" | jq -e '.datasets[0].keep.versions == 5 and .datasets[0].settings.shares[0].account == "partner" and .datasets[0].owner == "lab"' -->
+
+`"pin": [3]` keeps version 3 whatever the retention; `"unpin": [3]` and
+`"unshare": ["partner"]` undo. Another account reaches a dataset shared
+with it everywhere (jobs' `store:` mounts, downloads, S3 and WebDAV) and
+is refused one that is not.
+<!-- ci: test "$(curl -sS -o /dev/null -w '%{http_code}' -u "x:$PUMASI_TICKET" "$PUMASI_URL/dav/notes/ticker.wasm")" = 200 -->
+
+Retention runs every minute; `POST /api/v1/storage/prune` runs it now
+(`?name=` for one dataset, `&dry_run=true` to only list what would go).
+`GET /api/v1/storage/settings` lists every dataset with settings and the
+cluster's defaults; as admin, `PATCH` it with `{"keep": ...}` for the
+default retention and `PUT /api/v1/storage/images` with `{"max_images":
+32, "max_bytes": null, "days": 7}` for the private image cache:
+
+```sh
+curl -fsS -X POST -H "Authorization: Bearer $PUMASI_TICKET" "$PUMASI_URL/api/v1/storage/prune?name=notes&dry_run=true"
+curl -fsS -X PUT -H "Authorization: Bearer $PUMASI_ADMIN_TICKET" -H 'Content-Type: application/json' \
+  -d '{"max_images": 16, "max_bytes": null, "days": 7}' "$PUMASI_URL/api/v1/storage/images"
+```
+<!-- ci: curl -fsS -H "Authorization: Bearer $PUMASI_ADMIN_TICKET" "$PUMASI_URL/api/v1/storage/settings" | jq -e '.images.max_images == 16 and any(.datasets[]; .name == "notes")' -->
+<!-- ci: test "$(curl -sS -X PUT -H "Authorization: Bearer $PUMASI_TICKET" -H 'Content-Type: application/json' -d '{"max_images": 1}' -o /dev/null -w '%{http_code}' "$PUMASI_URL/api/v1/storage/images")" = 403 -->
+
 Every route, with its parameters, is in `$PUMASI_URL/api/openapi.json`
 (OpenAPI 3.1), which code generators and tools such as Postman read.
 

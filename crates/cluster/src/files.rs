@@ -60,11 +60,6 @@ pub const GRANT_TTL: Duration = Duration::from_secs(3600);
 /// Pushed or allowed collections are kept from garbage collection this
 /// long, until a tag refers to them.
 const PROTECT_RECENT: Duration = Duration::from_secs(2 * 3600);
-/// Private images kept in the store for the next job that runs them
-/// (1.18), the most recently used first.
-const IMAGE_CACHE_MAX: usize = 32;
-/// An image nothing ran for this long leaves the cache.
-const IMAGE_CACHE_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 /// How long a tag (`:1.36`) is taken to name the digest the registry gave
 /// for it, before the registry is asked again (for the manifest only).
 const IMAGE_REF_FRESH: Duration = Duration::from_secs(10 * 60);
@@ -105,6 +100,9 @@ pub struct FileStore {
     image_refs: Arc<Mutex<HashMap<ImageKey, (String, Instant)>>>,
     /// When each cached image (by its `imgc/` tag) was last used.
     image_used: Arc<Mutex<HashMap<String, Instant>>>,
+    /// How many images to keep, their bytes and age (1.26; 32 images for
+    /// a week before).
+    image_policy: Arc<Mutex<pumasi_proto::datasets::ImageCachePolicy>>,
 }
 
 impl std::fmt::Debug for FileStore {
@@ -154,6 +152,7 @@ impl FileStore {
             recent,
             image_refs: Default::default(),
             image_used: Default::default(),
+            image_policy: Default::default(),
         })
     }
 
@@ -588,28 +587,56 @@ impl FileStore {
         })
     }
 
-    /// Drops cached images nothing ran for [`IMAGE_CACHE_TTL`], and the
-    /// least recently used beyond [`IMAGE_CACHE_MAX`]. Jobs keep theirs
-    /// under their own tags.
-    async fn prune_images(&self) {
+    /// Sets how cached images are kept (1.26) and drops what no longer
+    /// fits.
+    pub async fn set_image_policy(&self, p: pumasi_proto::datasets::ImageCachePolicy) {
+        let changed = {
+            let mut cur = self.image_policy.lock().unwrap();
+            let changed = *cur != p;
+            *cur = p;
+            changed
+        };
+        if changed {
+            self.prune_images().await;
+        }
+    }
+
+    /// Drops cached images nothing ran for the policy's days, then the
+    /// least recently used beyond its number of images and bytes. Jobs
+    /// keep theirs under their own tags.
+    pub async fn prune_images(&self) {
         use n0_future::StreamExt;
+        let policy = *self.image_policy.lock().unwrap();
+        let ttl = Duration::from_secs(policy.days as u64 * 86_400);
         let Ok(mut tags) = self.store.tags().list_prefix(IMG_CACHE_PREFIX).await else {
             return;
         };
-        let mut names = Vec::new();
+        let mut found = Vec::new();
         while let Some(Ok(t)) = tags.next().await {
-            names.push(String::from_utf8_lossy(t.name.as_ref()).into_owned());
+            found.push((
+                String::from_utf8_lossy(t.name.as_ref()).into_owned(),
+                t.hash,
+            ));
         }
         let used = self.image_used.lock().unwrap().clone();
         // Never used since the control plane started: oldest.
-        names.sort_by_key(|n| std::cmp::Reverse(used.get(n).copied()));
-        for (i, name) in names.iter().enumerate() {
-            let stale = used
-                .get(name)
-                .is_some_and(|t| t.elapsed() > IMAGE_CACHE_TTL);
-            if i >= IMAGE_CACHE_MAX || stale {
+        found.sort_by_key(|(n, _)| std::cmp::Reverse(used.get(n).copied()));
+        let mut bytes: u64 = 0;
+        for (i, (name, root)) in found.iter().enumerate() {
+            let stale = used.get(name).is_some_and(|t| t.elapsed() > ttl);
+            let mut over = i >= policy.max_images as usize || stale;
+            if !over && let Some(max) = policy.max_bytes {
+                let size = blobs::entries(&self.store, *root)
+                    .await
+                    .map(|e| e.iter().map(|e| e.size).sum::<u64>())
+                    .unwrap_or(0);
+                bytes = bytes.saturating_add(size);
+                over = bytes > max;
+            }
+            if over {
                 let _ = self.untag(name).await;
                 self.image_used.lock().unwrap().remove(name);
+                debug!(image = %name, "image left the cache");
             }
         }
     }

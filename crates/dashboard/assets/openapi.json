@@ -2741,6 +2741,291 @@
           }
         }
       }
+    },
+    "/api/v1/storage/settings": {
+      "get": {
+        "summary": "Dataset settings, default retention and image cache",
+        "tags": [
+          "storage"
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StoreSettingsView"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "description": "Every dataset with settings of its own. A submitter sees its own datasets and the ones shared with it (without the owner's other shares)."
+      },
+      "patch": {
+        "summary": "Set the cluster's default retention",
+        "tags": [
+          "storage"
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StoreSettingsView"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "description": "Admin only. The body takes `keep` only.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DatasetSettingsPatch"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/storage/images": {
+      "put": {
+        "summary": "Set how private images are cached",
+        "tags": [
+          "storage"
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StoreSettingsView"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "description": "Admin only.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ImageCachePolicy"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/storage/prune": {
+      "post": {
+        "summary": "Remove versions past their retention",
+        "tags": [
+          "storage"
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "description": "Answers the versions removed, or with `dry_run` the ones that would be. Without `name`, every dataset (admin only); a submitter prunes its own.",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "dry_run",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/datasets/{name}/settings": {
+      "get": {
+        "summary": "One dataset's settings",
+        "tags": [
+          "storage"
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StoreSettingsView"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Dataset name"
+          }
+        ],
+        "description": "The dataset need not exist yet (an admin may set retention ahead)."
+      },
+      "patch": {
+        "summary": "Change a dataset's retention, pins, shares or cache cap",
+        "tags": [
+          "storage"
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StoreSettingsView"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Dataset name"
+          }
+        ],
+        "description": "The owner (or an admin) only. Sharing needs an existing dataset; a write share's versions are the owner's.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DatasetSettingsPatch"
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -3170,6 +3455,183 @@
           }
         },
         "additionalProperties": true
+      },
+      "StoreSettingsView": {
+        "type": "object",
+        "description": "Dataset settings (1.26).",
+        "properties": {
+          "default_keep": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Keep"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The cluster's default retention; null keeps every version."
+          },
+          "images": {
+            "$ref": "#/components/schemas/ImageCachePolicy"
+          },
+          "datasets": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "owner": {
+                  "type": "string",
+                  "description": "The account of the latest version; it pays for every version."
+                },
+                "versions": {
+                  "type": "integer"
+                },
+                "keep": {
+                  "$ref": "#/components/schemas/Keep"
+                },
+                "settings": {
+                  "type": "object",
+                  "properties": {
+                    "keep": {
+                      "oneOf": [
+                        {
+                          "$ref": "#/components/schemas/Keep"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "cache": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "description": "Most bytes of each node's cache its versions take."
+                    },
+                    "pinned": {
+                      "type": "array",
+                      "items": {
+                        "type": "integer"
+                      }
+                    },
+                    "shares": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Share"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "Keep": {
+        "type": "object",
+        "description": "Retention: a version goes once it is older than `days` or `versions` newer versions exist. The latest and pinned versions always stay.",
+        "properties": {
+          "versions": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "days": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        }
+      },
+      "Share": {
+        "type": "object",
+        "required": [
+          "account"
+        ],
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "write": {
+            "type": "boolean",
+            "description": "May add versions too (stored and billed as the owner's)."
+          }
+        }
+      },
+      "ImageCachePolicy": {
+        "type": "object",
+        "description": "How the control plane keeps pulled private images.",
+        "properties": {
+          "max_images": {
+            "type": "integer"
+          },
+          "max_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "days": {
+            "type": "integer"
+          }
+        }
+      },
+      "DatasetSettingsPatch": {
+        "type": "object",
+        "description": "Only the fields sent change. `keep` and `cache` take null to clear.",
+        "properties": {
+          "keep": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Keep"
+              },
+              {
+                "type": "string",
+                "description": "As the CLI takes it: `5`, `90d`, `5,90d`, `versions=5,days=90`, `all`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "cache": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A size such as `10G`."
+          },
+          "pin": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "unpin": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "share": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Share"
+            }
+          },
+          "unshare": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
       }
     }
   }

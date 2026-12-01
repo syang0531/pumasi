@@ -10,6 +10,7 @@ mod monitor;
 mod own_upgrade;
 mod security;
 mod service;
+mod store_cmd;
 mod ui;
 mod upgrade;
 mod verify_cmd;
@@ -678,6 +679,102 @@ enum StoreCmd {
     /// `pumasi store replicas`.
     Scrub {
         node: Option<String>,
+        #[command(flatten)]
+        admin: AdminArgs,
+    },
+    /// How long dataset NAME's versions stay: `versions=5,days=90`, `5`,
+    /// `90d`, `all`, or `default` for the cluster's. With --default, the
+    /// cluster's retention for datasets without their own (`none` keeps
+    /// every version). The latest and pinned versions always stay.
+    Keep {
+        /// NAME RETENTION, or RETENTION with --default.
+        #[arg(required = true, num_args = 1..=2)]
+        args: Vec<String>,
+        #[arg(long)]
+        default: bool,
+        #[command(flatten)]
+        admin: AdminArgs,
+    },
+    /// Keep a version (NAME@VERSION, or the latest of NAME) whatever the
+    /// retention, its job's going or a WebDAV or S3 write replacing it.
+    Pin {
+        dataset: String,
+        #[command(flatten)]
+        admin: AdminArgs,
+    },
+    /// Let retention take a pinned version again.
+    Unpin {
+        dataset: String,
+        #[command(flatten)]
+        admin: AdminArgs,
+    },
+    /// Let another account read dataset NAME (mount it in jobs, download
+    /// it, see it in S3 and WebDAV); with --write, add versions too. The
+    /// storage stays billed to you.
+    Share {
+        name: String,
+        account: String,
+        /// The account may add versions too (they are stored as yours).
+        #[arg(long)]
+        write: bool,
+        #[command(flatten)]
+        admin: AdminArgs,
+    },
+    /// Stop sharing dataset NAME with ACCOUNT.
+    Unshare {
+        name: String,
+        account: String,
+        #[command(flatten)]
+        admin: AdminArgs,
+    },
+    /// The most of each node's cache dataset NAME's versions may take
+    /// (e.g. 20G), or `none`.
+    Cache {
+        name: String,
+        size: String,
+        #[command(flatten)]
+        admin: AdminArgs,
+    },
+    /// Retention, cache caps, pinned versions and shares: every dataset's
+    /// with settings of its own, or NAME's.
+    Settings {
+        name: Option<String>,
+        #[command(flatten)]
+        admin: AdminArgs,
+    },
+    /// Remove the versions retention lets go now (it also runs every
+    /// minute), of NAME or of every dataset.
+    Prune {
+        name: Option<String>,
+        /// Only list what would go.
+        #[arg(long)]
+        dry_run: bool,
+        #[command(flatten)]
+        admin: AdminArgs,
+    },
+    /// How the control plane keeps private images it pulled for the next
+    /// job: the most images, their most bytes, the days an unused one
+    /// stays (32 images, any size, 7 days unless set). Without options,
+    /// shows them.
+    Images {
+        #[arg(long)]
+        max: Option<u32>,
+        /// e.g. 50G, or `none`.
+        #[arg(long)]
+        max_size: Option<String>,
+        #[arg(long)]
+        days: Option<u32>,
+        #[command(flatten)]
+        admin: AdminArgs,
+    },
+    /// How to mount the store as a folder on this machine (WebDAV from
+    /// `pumasi ui`, default http://127.0.0.1:7400).
+    Mount {
+        /// The dashboard's URL.
+        url: Option<String>,
+        /// Make an S3 key to sign in with and put it in the steps.
+        #[arg(long)]
+        create_key: bool,
         #[command(flatten)]
         admin: AdminArgs,
     },
@@ -4417,6 +4514,42 @@ async fn store(home: &Path, cmd: StoreCmd) -> Result<i32> {
             }
             Ok(0)
         }
+        StoreCmd::Keep {
+            args,
+            default,
+            admin,
+        } => store_cmd::keep(home, &admin, &args, default).await,
+        StoreCmd::Pin { dataset, admin } => store_cmd::pin(home, &admin, &dataset, true).await,
+        StoreCmd::Unpin { dataset, admin } => store_cmd::pin(home, &admin, &dataset, false).await,
+        StoreCmd::Share {
+            name,
+            account,
+            write,
+            admin,
+        } => store_cmd::share(home, &admin, &name, &account, Some(write)).await,
+        StoreCmd::Unshare {
+            name,
+            account,
+            admin,
+        } => store_cmd::share(home, &admin, &name, &account, None).await,
+        StoreCmd::Cache { name, size, admin } => store_cmd::cache(home, &admin, &name, &size).await,
+        StoreCmd::Settings { name, admin } => store_cmd::settings(home, &admin, name).await,
+        StoreCmd::Prune {
+            name,
+            dry_run,
+            admin,
+        } => store_cmd::prune(home, &admin, name, dry_run).await,
+        StoreCmd::Images {
+            max,
+            max_size,
+            days,
+            admin,
+        } => store_cmd::images(home, &admin, max, max_size, days).await,
+        StoreCmd::Mount {
+            url,
+            create_key,
+            admin,
+        } => store_cmd::mount(home, &admin, url, create_key).await,
         StoreCmd::Quota {
             account,
             size,

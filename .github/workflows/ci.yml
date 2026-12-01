@@ -544,6 +544,52 @@ jobs:
       - run: cargo build --release -p pumasi-cli
       - run: scripts/s3-gateway.sh --bin target/release/pumasi
 
+  # WebDAV at `/dav` of `pumasi ui` (1.26, scripts/webdav.sh): the litmus
+  # suite, a davfs2 mount, rclone, S3-key sign-in, sharing between accounts
+  # and retention.
+  webdav:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: soak
+      - name: litmus, davfs2 and rclone
+        run: |
+          sudo apt-get update -q
+          echo "davfs2 davfs2/suid_file boolean false" | sudo debconf-set-selections
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q litmus davfs2
+          v=1.71.1
+          curl -sSfL -o "$RUNNER_TEMP/rclone.zip" \
+            "https://github.com/rclone/rclone/releases/download/v$v/rclone-v$v-linux-amd64.zip"
+          unzip -q -j "$RUNNER_TEMP/rclone.zip" "rclone-v$v-linux-amd64/rclone" -d "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - run: cargo build --release -p pumasi-cli
+      - run: scripts/webdav.sh --bin target/release/pumasi
+
+  # The same folder through the Windows WebClient redirector (`net use`,
+  # what Explorer does), scripts/windows/webdav.ps1.
+  webdav-windows:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: webdav-windows
+      - run: cargo build --release -p pumasi-cli
+      - shell: pwsh
+        run: ./scripts/windows/webdav.ps1 -Bin target/release/pumasi.exe
+
   # macOS: the binary's minimum OS, and the Virtualization.framework
   # helper (signing, loading the framework at run time). Hosted Mac
   # runners are VMs without nested virtualization, so booting a guest is

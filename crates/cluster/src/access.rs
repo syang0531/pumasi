@@ -3,6 +3,8 @@
 //! submitter works with one account's jobs, schedules and datasets and sees
 //! only those.
 
+use std::collections::HashSet;
+
 use anyhow::{Context, Result, ensure};
 use pumasi_proto::{
     job::{JobId, JobSubmission},
@@ -149,6 +151,10 @@ fn op_name(op: &AdminOp) -> &'static str {
         HoneypotSend { .. } => "send honeypots",
         GpuHealth => "read GPU health",
         GpuCordon { .. } => "cordon GPUs",
+        StoreSettings { .. } => "read dataset settings",
+        SetStoreSettings { .. } => "change dataset settings",
+        StorePrune { .. } => "prune datasets",
+        SetImageCache(_) => "change the image cache",
     }
 }
 
@@ -218,6 +224,7 @@ pub fn admit(st: &State, caller: &Caller, op: AdminOp) -> Result<AdminOp> {
             | ScoreHistory { .. }
             | PushKey
             | GpuHealth
+            | StoreSettings { .. }
             | HaStatus => Ok(op),
             other => Err(denied(caller, &other)),
         },
@@ -256,11 +263,40 @@ fn own_dataset(st: &State, account: &str, name: &str, version: Option<u32>) -> R
     Ok(())
 }
 
-/// A submitter mounts only its own account's datasets.
+/// The dataset is the account's own or shared with it (1.26).
+fn readable_dataset(st: &State, account: &str, name: &str, version: Option<u32>) -> Result<()> {
+    st.dataset(name, version)?;
+    if st.may_read_dataset(account, name) {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "dataset {name} belongs to account {} (and is not shared with {account})",
+        st.dataset_owner(name).unwrap_or_default()
+    )
+}
+
+/// A write to dataset `name` (when it exists) by `account`: its own, or
+/// shared with it for writing, in which case the version is the owner's
+/// (1.26). Returns the account the version goes to.
+fn writable_dataset(st: &State, account: &str, name: &str) -> Result<String> {
+    let Some(owner) = st.dataset_owner(name) else {
+        return Ok(account.to_string());
+    };
+    if owner == account {
+        return Ok(account.to_string());
+    }
+    ensure!(
+        st.may_write_dataset(account, name),
+        "dataset {name} belongs to account {owner} (and is not shared with {account} for writing)"
+    );
+    Ok(owner.to_string())
+}
+
+/// A submitter mounts only datasets of its own account or shared with it.
 fn own_mounts(st: &State, account: &str, sub: &JobSubmission) -> Result<()> {
     for m in sub.mounts.iter().chain(sub.task_mounts.iter().flatten()) {
         if let MountSource::Dataset { name, version } = &m.source {
-            own_dataset(st, account, name, *version)?;
+            readable_dataset(st, account, name, *version)?;
         }
     }
     Ok(())
@@ -269,7 +305,14 @@ fn own_mounts(st: &State, account: &str, sub: &JobSubmission) -> Result<()> {
 fn submitter(st: &State, caller: &Caller, account: &str, op: AdminOp) -> Result<AdminOp> {
     use AdminOp::*;
     match &op {
-        StoreFiles { name, version } => own_dataset(st, account, name, *version)?,
+        StoreFiles { name, version } => readable_dataset(st, account, name, *version)?,
+        StoreSettings { name: Some(name) } => readable_dataset(st, account, name, None)?,
+        SetStoreSettings {
+            name: Some(name), ..
+        }
+        | StorePrune {
+            name: Some(name), ..
+        } => own_dataset(st, account, name, None)?,
         SetReplication {
             name: Some(name), ..
         } => {
@@ -372,6 +415,9 @@ fn submitter(st: &State, caller: &Caller, account: &str, op: AdminOp) -> Result<
         | StoreFiles { .. }
         | Replication { .. }
         | SetReplication { name: Some(_), .. }
+        | StoreSettings { .. }
+        | SetStoreSettings { name: Some(_), .. }
+        | StorePrune { name: Some(_), .. }
         | StoreUpload { .. }) => op,
         S3Commit {
             name,
@@ -381,9 +427,7 @@ fn submitter(st: &State, caller: &Caller, account: &str, op: AdminOp) -> Result<
             meta,
         } => {
             pin(&mut asked, account)?;
-            if st.dataset(&name, None).is_ok() {
-                own_dataset(st, account, &name, None)?;
-            }
+            asked = Some(writable_dataset(st, account, &name)?);
             S3Commit {
                 name,
                 base,
@@ -408,10 +452,8 @@ fn submitter(st: &State, caller: &Caller, account: &str, op: AdminOp) -> Result<
             account: mut asked,
         } => {
             pin(&mut asked, account)?;
-            if let Some(n) = &name
-                && st.dataset(n, None).is_ok()
-            {
-                own_dataset(st, account, n, None)?;
+            if let Some(n) = &name {
+                asked = Some(writable_dataset(st, account, n)?);
             }
             StoreCommit {
                 root,
@@ -436,7 +478,9 @@ fn submitter(st: &State, caller: &Caller, account: &str, op: AdminOp) -> Result<
         }
         StoreOpen { reader, target } => {
             match &target {
-                StoreTarget::Dataset { name, version } => own_dataset(st, account, name, *version)?,
+                StoreTarget::Dataset { name, version } => {
+                    readable_dataset(st, account, name, *version)?
+                }
                 StoreTarget::Job { id } => own_job(st, account, id)?,
             }
             StoreOpen { reader, target }
@@ -468,6 +512,16 @@ fn submitter(st: &State, caller: &Caller, account: &str, op: AdminOp) -> Result<
 /// Leaves out of a reply what a submitter may not see: other accounts'
 /// jobs, balances, datasets, quotas and schedules.
 pub fn scope(caller: &Caller, resp: AdminResponse) -> AdminResponse {
+    scope_shared(caller, resp, &HashSet::new())
+}
+
+/// [`scope`], keeping the datasets other accounts shared with the caller
+/// (`shared`, 1.26).
+pub fn scope_shared(
+    caller: &Caller,
+    resp: AdminResponse,
+    shared: &HashSet<String>,
+) -> AdminResponse {
     let Caller::Submitter { account, .. } = caller else {
         return resp;
     };
@@ -481,8 +535,20 @@ pub fn scope(caller: &Caller, resp: AdminResponse) -> AdminResponse {
             AdminResponse::Accounts(v)
         }
         AdminResponse::Datasets(mut v) => {
-            v.retain(|d| d.account == *account);
+            v.retain(|d| d.account == *account || shared.contains(&d.name));
             AdminResponse::Datasets(v)
+        }
+        // Its own datasets' settings, and of those shared with it only
+        // that they are.
+        AdminResponse::StoreSettings(mut v) => {
+            v.datasets
+                .retain(|d| d.owner == *account || shared.contains(&d.name));
+            for d in &mut v.datasets {
+                if d.owner != *account {
+                    d.settings.shares.retain(|s| s.account == *account);
+                }
+            }
+            AdminResponse::StoreSettings(v)
         }
         AdminResponse::Replication(mut r) => {
             r.datasets.retain(|d| d.account == *account);

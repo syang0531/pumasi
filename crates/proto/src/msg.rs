@@ -427,6 +427,12 @@ pub enum ToAgent {
     /// Run the memory kernel now and answer with
     /// [`FromAgent::ChallengeResult`]; the control plane times it.
     MemoryChallenge(crate::verify::MemoryChallenge),
+    // Minor 15 (1.26) from here.
+    /// The datasets whose versions may take only so much of the node's
+    /// cache (their `cache` setting): beyond it, the least recently used
+    /// of their collections go first. Sent after [`ToAgent::Cache`] when it
+    /// changes; an empty list lifts every cap.
+    CacheDatasets(Vec<crate::datasets::DatasetCache>),
 }
 
 /// How a task ended.
@@ -1472,6 +1478,30 @@ pub enum AdminOp {
         gpu: u32,
         cordon: bool,
     },
+    // 1.26 from here.
+    /// Dataset settings: one dataset's (it need not have a version yet),
+    /// or every dataset with settings of its own, with the cluster's
+    /// default retention and image cache ([`AdminResponse::StoreSettings`]).
+    StoreSettings {
+        name: Option<String>,
+    },
+    /// Changes a dataset's retention, cache cap, pins and shares (only
+    /// what the patch names); without a name, the cluster's default
+    /// retention (`patch.keep`). Answers like [`AdminOp::StoreSettings`]
+    /// for the same name.
+    SetStoreSettings {
+        name: Option<String>,
+        patch: Box<crate::datasets::DatasetPatch>,
+    },
+    /// Removes the versions retention lets go now (one dataset, or all),
+    /// or with `dry_run` only lists them ([`AdminResponse::Datasets`]).
+    StorePrune {
+        name: Option<String>,
+        dry_run: bool,
+    },
+    /// Sets how the control plane keeps the private images it pulled.
+    /// Answers like [`AdminOp::StoreSettings`] without a name.
+    SetImageCache(crate::datasets::ImageCachePolicy),
 }
 
 /// The longest [`AdminOp::JobWait`] and [`AdminOp::LogsWait`] (1.19):
@@ -1926,6 +1956,8 @@ pub enum AdminResponse {
     PushKey(String),
     // 1.25 from here.
     GpuHealth(Box<crate::gpuwatch::GpuHealthView>),
+    // 1.26 from here.
+    StoreSettings(Box<crate::datasets::StoreSettingsView>),
 }
 
 /// One task of a job: the node it ran on by name, and how long each part

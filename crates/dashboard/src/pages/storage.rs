@@ -12,6 +12,7 @@ use axum::{
 };
 use maud::{Markup, html};
 use pumasi_proto::{
+    datasets::{DatasetPatch, DatasetSettingsView, ImageCachePolicy, Keep, StoreSettingsView},
     msg::{AdminOp, AdminResponse},
     replica::{DatasetReplicas, ReplicaState, ReplicationView},
     store::{DatasetView, StoreTarget, StoreUsageView},
@@ -221,7 +222,12 @@ async fn render_list(ctx: &Ctx) -> anyhow::Result<Response> {
         }
     };
     let endpoint = format!("{}/s3", ctx.st.public_url);
+    let dav = format!("{}/dav/", ctx.st.public_url);
+    let settings = store_settings(ctx, None).await;
     let bottom = html! {
+        @if ctx.me.is_admin() && let Some(s) = &settings {
+            (retention_section(ctx, s))
+        }
         @if ctx.me.is_admin() {
             section {
                 h2 { (l.t("Copies and scrubs", "사본과 검사")) }
@@ -236,6 +242,16 @@ async fn render_list(ctx: &Ctx) -> anyhow::Result<Response> {
                     " " span class="dim" { (l.t("Reads every copy back and checks it against its BLAKE3 hashes (also weekly on its own).",
                                                   "모든 사본을 다시 읽어 BLAKE3 해시와 대조합니다 (매주 자동으로도 합니다).")) }
                 }
+            }
+        }
+        section #dav {
+            h2 { (l.t("Mount as a folder", "폴더로 마운트")) }
+            p class="dim" {
+                (l.t("Finder, Windows Explorer, GNOME Files, davfs2 and rclone open the datasets as a folder over WebDAV at",
+                     "Finder, Windows 탐색기, GNOME 파일, davfs2, rclone은 다음 WebDAV 주소로 데이터셋을 폴더처럼 엽니다:"))
+                " " code #dav-url { (dav) } ". "
+                (l.t("Sign in with any name and a ticket as the password, or with an S3 key (id and secret). `pumasi store mount` prints the steps for this computer.",
+                     "아무 이름과 티켓(비밀번호)으로, 또는 S3 키(ID와 비밀 키)로 로그인합니다. `pumasi store mount`가 이 컴퓨터에 맞는 단계를 보여줍니다."))
             }
         }
         section #s3 {
@@ -293,6 +309,17 @@ pub async fn versions(ctx: Ctx, Path(name): Path<String>) -> Response {
     };
     let can = ctx.me.can_submit();
     let rep = replication(&ctx, Some(name.clone())).await;
+    let settings = store_settings(&ctx, Some(name.clone()))
+        .await
+        .and_then(|mut s| s.datasets.pop());
+    let owner = settings
+        .as_ref()
+        .is_some_and(|s| ctx.me.is_admin() || ctx.me.account() == Some(s.owner.as_str()));
+    let pinned = |v: u32| {
+        settings
+            .as_ref()
+            .is_some_and(|s| s.settings.pinned.contains(&v))
+    };
     let copies = |v: u32| {
         rep.as_ref()
             .and_then(|r| r.datasets.iter().find(|x| x.name == name && x.version == v))
@@ -303,7 +330,8 @@ pub async fn versions(ctx: Ctx, Path(name): Path<String>) -> Response {
         .map(|d| {
             html! {
                 tr data-version=(d.version) {
-                    td { "v" (d.version) }
+                    td { "v" (d.version)
+                        @if pinned(d.version) { " " span class="badge ok" data-pinned title=(l.t("kept whatever the retention says", "보관 정책과 상관없이 보관")) { (l.t("pinned", "고정")) } } }
                     td {
                         @if let Some(r) = copies(d.version) {
                             (copies_badge(l, r))
@@ -324,6 +352,14 @@ pub async fn versions(ctx: Ctx, Path(name): Path<String>) -> Response {
                         @if can {
                             a href={"/storage/" (d.name) "/download.zip?version=" (d.version)} download { (l.t("Download", "받기")) }
                             " "
+                            @if owner {
+                                @let pin = !pinned(d.version);
+                                button class="link" hx-post={"/storage/" (d.name) "/settings"} hx-target="#flash"
+                                    hx-vals=(serde_json::json!({"action": if pin { "pin" } else { "unpin" }, "version": d.version.to_string()}).to_string()) {
+                                    @if pin { (l.t("Pin", "고정")) } @else { (l.t("Unpin", "고정 해제")) }
+                                }
+                                " "
+                            }
                             button class="link danger" hx-post={"/storage/" (d.name) "/remove"} hx-vals=(serde_json::json!({"version": d.version}).to_string())
                                 hx-target="#flash" hx-confirm=(l.t("Delete this version?", "이 버전을 지울까요?")) { (l.t("Delete", "삭제")) }
                         }
@@ -354,6 +390,7 @@ pub async fn versions(ctx: Ctx, Path(name): Path<String>) -> Response {
         .and_then(|r| r.datasets.iter().find(|x| x.name == name))
         .map(|r| (r.own_factor, r.factor));
     let bottom = html! {
+        @if let Some(s) = &settings { (dataset_settings_section(&ctx, s, owner)) }
         @if can && let Some((own, factor)) = own {
             section {
                 h2 { (l.t("Copies", "사본")) }
@@ -568,5 +605,260 @@ pub async fn download(
     match res {
         Ok((dir, zip, label)) => super::jobs::zip_response(dir, &zip, &label).await,
         Err(e) => ctx.fail(e, false),
+    }
+}
+
+async fn store_settings(ctx: &Ctx, name: Option<String>) -> Option<StoreSettingsView> {
+    match ctx.call(AdminOp::StoreSettings { name }).await {
+        Ok(AdminResponse::StoreSettings(v)) => Some(*v),
+        _ => None,
+    }
+}
+
+fn keep_text(l: crate::i18n::Lang, k: &Keep) -> String {
+    match (k.versions, k.days) {
+        (None, None) => l.t("every version", "모든 버전").into(),
+        (Some(v), None) => format!("{v} {}", l.t("newest versions", "개 최신 버전")),
+        (None, Some(d)) => format!("{d} {}", l.t("days", "일")),
+        (Some(v), Some(d)) => format!(
+            "{v} {} · {d} {}",
+            l.t("versions", "개 버전"),
+            l.t("days", "일")
+        ),
+    }
+}
+
+/// The cluster's default retention and the image cache (admins).
+fn retention_section(ctx: &Ctx, s: &StoreSettingsView) -> Markup {
+    let l = ctx.l;
+    let k = s.default_keep.unwrap_or_default();
+    let i = &s.images;
+    let own: Vec<_> = s
+        .datasets
+        .iter()
+        .map(|d| {
+            html! {
+                tr data-ds-settings=(d.name) {
+                    td { a href={"/storage/" (d.name)} { (d.name) } }
+                    td { (d.owner) }
+                    td { (keep_text(l, &d.keep)) }
+                    td { (d.settings.pinned.len()) }
+                    td { (d.settings.shares.iter().map(|s| if s.write { format!("{} (rw)", s.account) } else { s.account.clone() }).collect::<Vec<_>>().join(", ")) }
+                    td { @if let Some(c) = d.settings.cache { (format_size(c)) } @else { "—" } }
+                }
+            }
+        })
+        .collect();
+    html! {
+        section #retention {
+            h2 { (l.t("Retention", "보관 정책")) }
+            p class="dim" { (l.t("Old versions go once they are older than the days or have that many newer versions. The latest version and pinned versions always stay. A dataset's own setting wins.",
+                                 "오래된 버전은 기간이 지나거나 더 새로운 버전이 그 수만큼 생기면 지워집니다. 최신 버전과 고정한 버전은 항상 남습니다. 데이터셋에 따로 정한 값이 우선합니다.")) }
+            form class="row" hx-post="/storage/settings" hx-target="#flash" {
+                input type="hidden" name="action" value="keep";
+                div { label for="keep-versions" { (l.t("Versions to keep (default)", "남길 버전 수 (기본)")) }
+                    input #keep-versions type="number" name="versions" min="1" value=[k.versions]; }
+                div { label for="keep-days" { (l.t("Days to keep (default)", "보관 일수 (기본)")) }
+                    input #keep-days type="number" name="days" min="1" value=[k.days]; }
+                button type="submit" { (l.t("Save", "저장")) }
+            }
+            (table(&[l.t("Dataset", "데이터셋"), l.t("Owner", "소유자"), l.t("Keeps", "보관"), l.t("Pinned", "고정"), l.t("Shared with", "공유 대상"), l.t("Cache cap", "캐시 상한")],
+                own, l.t("No dataset has settings of its own.", "따로 설정한 데이터셋이 없습니다.")))
+            h3 { (l.t("Private image cache", "비공개 이미지 캐시")) }
+            form class="row" hx-post="/storage/images" hx-target="#flash" {
+                div { label for="img-max" { (l.t("Most images", "최대 이미지 수")) }
+                    input #img-max type="number" name="max_images" min="1" max="100000" value=(i.max_images); }
+                div { label for="img-size" { (l.t("Most bytes", "최대 크기")) }
+                    input #img-size name="max_size" placeholder="50G" value=[i.max_bytes.map(format_size)]; }
+                div { label for="img-days" { (l.t("Days unused", "미사용 일수")) }
+                    input #img-days type="number" name="days" min="1" max="3650" value=(i.days); }
+                button type="submit" { (l.t("Save", "저장")) }
+            }
+        }
+    }
+}
+
+/// One dataset's retention, cache cap and shares.
+fn dataset_settings_section(ctx: &Ctx, d: &DatasetSettingsView, owner: bool) -> Markup {
+    let l = ctx.l;
+    let own = d.settings.keep.unwrap_or_default();
+    let post = format!("/storage/{}/settings", d.name);
+    let share_rows = d
+        .settings
+        .shares
+        .iter()
+        .map(|s| {
+            html! {
+                tr data-share=(s.account) {
+                    td { (s.account) }
+                    td { @if s.write { (l.t("read and write", "읽기·쓰기")) } @else { (l.t("read", "읽기")) } }
+                    td { @if owner {
+                        button class="link danger" hx-post=(post) hx-target="#flash"
+                            hx-vals=(serde_json::json!({"action": "unshare", "account": s.account}).to_string()) { (l.t("Stop sharing", "공유 중지")) }
+                    } }
+                }
+            }
+        })
+        .collect();
+    html! {
+        section #dataset-settings {
+            h2 { (l.t("Settings", "설정")) }
+            p class="dim" {
+                (l.t("Owner", "소유자")) ": " strong { (d.owner) } " · "
+                (l.t("keeps", "보관")) ": " strong data-keep { (keep_text(l, &d.keep)) }
+                @if d.settings.keep.is_none() { " (" (l.t("cluster default", "클러스터 기본값")) ")" }
+                " · " (l.t("cache cap", "캐시 상한")) ": " strong { @if let Some(c) = d.settings.cache { (format_size(c)) } @else { (l.t("none", "없음")) } }
+            }
+            @if owner {
+                form class="row" hx-post=(post) hx-target="#flash" {
+                    input type="hidden" name="action" value="keep";
+                    div { label for="ds-keep-versions" { (l.t("Versions to keep", "남길 버전 수")) }
+                        input #ds-keep-versions type="number" name="versions" min="1" value=[own.versions]; }
+                    div { label for="ds-keep-days" { (l.t("Days to keep", "보관 일수")) }
+                        input #ds-keep-days type="number" name="days" min="1" value=[own.days]; }
+                    button type="submit" { (l.t("Save", "저장")) }
+                    @if d.settings.keep.is_some() {
+                        button type="submit" name="action" value="keep-default" class="link" { (l.t("Use the cluster default", "클러스터 기본값 쓰기")) }
+                    }
+                }
+                form class="row" hx-post=(post) hx-target="#flash" {
+                    input type="hidden" name="action" value="cache";
+                    div { label for="ds-cache" { (l.t("Most of each node's cache", "노드 캐시에서 차지할 최대 크기")) }
+                        input #ds-cache name="cache" placeholder="10G" value=[d.settings.cache.map(format_size)]; }
+                    button type="submit" { (l.t("Save", "저장")) }
+                }
+            }
+            h3 { (l.t("Shared with", "공유 대상")) }
+            (table(&[l.t("Account", "계정"), l.t("Access", "권한"), ""], share_rows,
+                l.t("Not shared: only its owner's tickets and keys reach it.", "공유하지 않음: 소유자의 티켓과 키로만 접근합니다.")))
+            @if owner {
+                form class="row" hx-post=(post) hx-target="#flash" {
+                    input type="hidden" name="action" value="share";
+                    div { label for="share-account" { (l.t("Account", "계정")) } input #share-account name="account" required; }
+                    div { label { input type="checkbox" name="write" value="1"; " " (l.t("may add versions", "버전 추가 허용")) } }
+                    button type="submit" { (l.t("Share", "공유")) }
+                }
+                p class="dim" { (l.t("Versions another account adds are stored and billed as the owner's.", "다른 계정이 추가한 버전도 소유자의 것으로 저장되고 과금됩니다.")) }
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct SettingsForm {
+    action: String,
+    versions: Option<String>,
+    days: Option<String>,
+    cache: Option<String>,
+    version: Option<String>,
+    account: Option<String>,
+    write: Option<String>,
+    max_images: Option<String>,
+    max_size: Option<String>,
+}
+
+fn number(v: &Option<String>) -> anyhow::Result<Option<u32>> {
+    match v.as_deref().map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(v) => Ok(Some(
+            v.parse().with_context(|| format!("not a number: {v}"))?,
+        )),
+    }
+}
+
+impl SettingsForm {
+    fn patch(&self) -> anyhow::Result<DatasetPatch> {
+        let mut p = DatasetPatch::default();
+        match self.action.as_str() {
+            "keep" => {
+                let k = Keep {
+                    versions: number(&self.versions)?,
+                    days: number(&self.days)?,
+                };
+                p.keep = Some((!k.keeps_all()).then_some(k));
+            }
+            "keep-default" => p.keep = Some(None),
+            "cache" => {
+                p.cache = Some(match self.cache.as_deref().map(str::trim) {
+                    None | Some("") => None,
+                    Some(c) => Some(pumasi_proto::store::parse_size(c)?),
+                })
+            }
+            "pin" | "unpin" => {
+                let v = number(&self.version)?.context("which version?")?;
+                p.pin = vec![(Some(v), self.action == "pin")];
+            }
+            "share" | "unshare" => {
+                let a = self
+                    .account
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|a| !a.is_empty())
+                    .context("which account?")?;
+                let mode = (self.action == "share").then_some(self.write.is_some());
+                p.share = vec![(a.to_string(), mode)];
+            }
+            other => anyhow::bail!("unknown change {other}"),
+        }
+        Ok(p)
+    }
+}
+
+async fn save_settings(
+    ctx: &Ctx,
+    name: Option<String>,
+    f: &SettingsForm,
+) -> anyhow::Result<AdminResponse> {
+    let patch = f.patch()?;
+    ctx.call(AdminOp::SetStoreSettings {
+        name,
+        patch: Box::new(patch),
+    })
+    .await
+}
+
+/// The cluster's default retention.
+pub async fn set_default_settings(
+    ctx: Ctx,
+    headers: HeaderMap,
+    Form(f): Form<SettingsForm>,
+) -> Response {
+    match save_settings(&ctx, None, &f).await {
+        Ok(_) => ctx.done(ctx.t(
+            "Saved. Retention runs every minute.",
+            "저장했습니다. 보관 정책은 1분마다 적용됩니다.",
+        )),
+        Err(e) => ctx.fail(e, hx(&headers)),
+    }
+}
+
+pub async fn set_dataset_settings(
+    ctx: Ctx,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Form(f): Form<SettingsForm>,
+) -> Response {
+    match save_settings(&ctx, Some(name), &f).await {
+        Ok(_) => ctx.done(ctx.t("Saved.", "저장했습니다.")),
+        Err(e) => ctx.fail(e, hx(&headers)),
+    }
+}
+
+pub async fn set_images(ctx: Ctx, headers: HeaderMap, Form(f): Form<SettingsForm>) -> Response {
+    let res = async {
+        let p = ImageCachePolicy {
+            max_images: number(&f.max_images)?.unwrap_or(ImageCachePolicy::default().max_images),
+            max_bytes: match f.max_size.as_deref().map(str::trim) {
+                None | Some("") => None,
+                Some(s) => Some(pumasi_proto::store::parse_size(s)?),
+            },
+            days: number(&f.days)?.unwrap_or(ImageCachePolicy::default().days),
+        };
+        ctx.call(AdminOp::SetImageCache(p)).await
+    }
+    .await;
+    match res {
+        Ok(_) => ctx.done(ctx.t("Saved.", "저장했습니다.")),
+        Err(e) => ctx.fail(e, hx(&headers)),
     }
 }

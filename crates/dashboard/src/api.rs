@@ -38,6 +38,7 @@ pub fn routes(uploads: DefaultBodyLimit) -> Router<St> {
     // Named here so that every route below stays on one line, which is
     // how the test finds them.
     let policy = get(account_policy).patch(patch_account_policy);
+    let ds_settings = get(dataset_settings).patch(patch_dataset_settings);
     Router::new()
         .route("/whoami", get(whoami))
         .route("/status", get(status))
@@ -84,6 +85,13 @@ pub fn routes(uploads: DefaultBodyLimit) -> Router<St> {
         .route("/ledger", get(ledger))
         .route("/datasets", get(datasets))
         .route("/storage", get(storage))
+        .route(
+            "/storage/settings",
+            get(store_settings).patch(set_default_keep),
+        )
+        .route("/storage/images", put(set_image_cache))
+        .route("/storage/prune", post(prune))
+        .route("/datasets/{name}/settings", ds_settings)
         .route("/prices", get(prices))
         .route("/confidential", get(confidential))
         .route("/invites", post(invite))
@@ -1073,6 +1081,167 @@ async fn datasets(axum::extract::State(st): S, a: Api, Query(q): Query<DatasetsQ
 
 async fn storage(axum::extract::State(st): S, a: Api) -> Response {
     simple(st, a, AdminOp::StoreUsage).await
+}
+
+/// Dataset settings (1.26): every dataset with settings of its own, the
+/// cluster's default retention and the image cache.
+async fn store_settings(axum::extract::State(st): S, a: Api) -> Response {
+    simple(st, a, AdminOp::StoreSettings { name: None }).await
+}
+
+async fn dataset_settings(
+    axum::extract::State(st): S,
+    a: Api,
+    Path(name): Path<String>,
+) -> Response {
+    simple(st, a, AdminOp::StoreSettings { name: Some(name) }).await
+}
+
+/// A JSON change to a dataset's settings. `keep` and `cache` take `null`
+/// to clear them; `keep` is `{"versions": 5, "days": 90}` or the CLI's
+/// text (`"5,90d"`, `"all"`); `cache` is a size (`"10G"`).
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct DatasetBody {
+    #[serde(default, with = "double_option")]
+    keep: Option<Option<KeepBody>>,
+    #[serde(default, with = "double_option")]
+    cache: Option<Option<String>>,
+    #[serde(default)]
+    pin: Vec<u32>,
+    #[serde(default)]
+    unpin: Vec<u32>,
+    /// Accounts that may read it (`write: true` to add versions too).
+    #[serde(default)]
+    share: Vec<pumasi_proto::datasets::Share>,
+    #[serde(default)]
+    unshare: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum KeepBody {
+    Text(String),
+    Table(pumasi_proto::datasets::Keep),
+}
+
+impl KeepBody {
+    fn keep(self) -> anyhow::Result<pumasi_proto::datasets::Keep> {
+        match self {
+            Self::Text(t) => pumasi_proto::datasets::parse_keep(&t),
+            Self::Table(k) => Ok(k),
+        }
+    }
+}
+
+/// `null` and absent apart: `Some(None)` clears.
+mod double_option {
+    use serde::{Deserialize, Deserializer};
+
+    pub fn deserialize<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<Option<T>>, D::Error> {
+        Option::<T>::deserialize(d).map(Some)
+    }
+}
+
+impl DatasetBody {
+    fn patch(self) -> anyhow::Result<pumasi_proto::datasets::DatasetPatch> {
+        let keep = match self.keep {
+            None => None,
+            Some(None) => Some(None),
+            Some(Some(k)) => Some(Some(k.keep()?).filter(|k| !k.keeps_all())),
+        };
+        let cache = match self.cache {
+            None => None,
+            Some(None) => Some(None),
+            Some(Some(c)) => Some(Some(pumasi_proto::store::parse_size(&c)?)),
+        };
+        let pin = self
+            .pin
+            .into_iter()
+            .map(|v| (Some(v), true))
+            .chain(self.unpin.into_iter().map(|v| (Some(v), false)))
+            .collect();
+        let share = self
+            .share
+            .into_iter()
+            .map(|s| (s.account, Some(s.write)))
+            .chain(self.unshare.into_iter().map(|a| (a, None)))
+            .collect();
+        Ok(pumasi_proto::datasets::DatasetPatch {
+            keep,
+            cache,
+            pin,
+            share,
+        })
+    }
+}
+
+async fn change_settings(st: St, a: Api, name: Option<String>, body: &[u8]) -> Response {
+    let patch = serde_json::from_slice::<DatasetBody>(body)
+        .map_err(anyhow::Error::from)
+        .and_then(DatasetBody::patch);
+    match patch {
+        Ok(patch) => {
+            simple(
+                st,
+                a,
+                AdminOp::SetStoreSettings {
+                    name,
+                    patch: Box::new(patch),
+                },
+            )
+            .await
+        }
+        Err(e) => error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+    }
+}
+
+async fn patch_dataset_settings(
+    axum::extract::State(st): S,
+    a: Api,
+    Path(name): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    change_settings(st, a, Some(name), &body).await
+}
+
+/// The cluster's default retention (`{"keep": ...}` only).
+async fn set_default_keep(
+    axum::extract::State(st): S,
+    a: Api,
+    body: axum::body::Bytes,
+) -> Response {
+    change_settings(st, a, None, &body).await
+}
+
+async fn set_image_cache(
+    axum::extract::State(st): S,
+    a: Api,
+    Json(p): Json<pumasi_proto::datasets::ImageCachePolicy>,
+) -> Response {
+    simple(st, a, AdminOp::SetImageCache(p)).await
+}
+
+#[derive(Deserialize)]
+struct PruneQuery {
+    name: Option<String>,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+/// Removes (or with `dry_run` lists) the versions retention lets go.
+async fn prune(axum::extract::State(st): S, a: Api, Query(q): Query<PruneQuery>) -> Response {
+    simple(
+        st,
+        a,
+        AdminOp::StorePrune {
+            name: q.name,
+            dry_run: q.dry_run,
+        },
+    )
+    .await
 }
 
 async fn prices(axum::extract::State(st): S, a: Api) -> Response {

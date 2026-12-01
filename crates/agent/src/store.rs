@@ -87,6 +87,9 @@ struct Policy {
     cap: Option<u64>,
     per_account: Option<u64>,
     keep: std::collections::HashSet<BlobHash>,
+    /// Datasets with a cap of their own (1.26): the most bytes of their
+    /// collections the cache holds.
+    datasets: Vec<(u64, std::collections::HashSet<BlobHash>)>,
 }
 
 impl Policy {
@@ -116,6 +119,23 @@ fn eviction_order(cache: &HashMap<BlobHash, Cached>, policy: &Policy) -> Vec<Blo
             {
                 *held -= e.size;
                 gone.insert(**root);
+                out.push(**root);
+            }
+        }
+    }
+    // A dataset over its own cap (1.26) loses its oldest versions.
+    for (cap, roots) in &policy.datasets {
+        let mut held: u64 = cache
+            .iter()
+            .filter(|(r, _)| roots.contains(*r) && !gone.contains(*r))
+            .map(|(_, e)| e.size)
+            .sum();
+        for (root, e) in &idle {
+            if held <= *cap {
+                break;
+            }
+            if roots.contains(*root) && gone.insert(**root) {
+                held -= e.size;
                 out.push(**root);
             }
         }
@@ -431,6 +451,25 @@ impl NodeStore {
                 cap = p.cap(),
                 per_account = ?p.per_account,
                 "file store cache settings from the cluster"
+            );
+        }
+        self.evict().await;
+    }
+
+    /// Takes the control plane's caps per dataset (1.26) and evicts what
+    /// no longer fits.
+    pub async fn set_dataset_caps(&self, groups: Vec<pumasi_proto::datasets::DatasetCache>) {
+        {
+            let mut policy = self.policy.lock().unwrap();
+            policy.datasets = groups
+                .iter()
+                .map(|g| (g.cap, g.roots.iter().copied().collect()))
+                .collect();
+        }
+        if !groups.is_empty() {
+            info!(
+                datasets = groups.len(),
+                "file store cache caps per dataset from the cluster"
             );
         }
         self.evict().await;
@@ -847,5 +886,20 @@ mod tests {
         // alice had 80 and loses her oldest; bob's 80 includes one in
         // use, so only his idle one can go.
         assert_eq!(eviction_order(&cache, &p), vec![r(1), r(3)]);
+        // A dataset over its own cap (1.26) loses its oldest idle
+        // versions, whatever the cache's size.
+        let p = Policy {
+            own_cap: 1000,
+            datasets: vec![(40, [r(1), r(2), r(4)].into_iter().collect())],
+            ..Default::default()
+        };
+        // r(1), r(2) and r(4) hold 120; r(4) is in use, so r(1) and r(2) go.
+        assert_eq!(eviction_order(&cache, &p), vec![r(1), r(2)]);
+        let p = Policy {
+            own_cap: 1000,
+            datasets: vec![(80, [r(1), r(2), r(3)].into_iter().collect())],
+            ..Default::default()
+        };
+        assert_eq!(eviction_order(&cache, &p), vec![r(1)]);
     }
 }

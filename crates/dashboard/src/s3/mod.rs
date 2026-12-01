@@ -18,8 +18,8 @@
 //! in a file store of its own in the temporary directory.
 
 mod chunked;
-mod sigv4;
-mod xml;
+pub(crate) mod sigv4;
+pub(crate) mod xml;
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -113,23 +113,23 @@ pub fn routes() -> Router<St> {
 
 #[derive(Debug, Clone)]
 pub struct S3Error {
-    code: &'static str,
-    msg: String,
+    pub(crate) code: &'static str,
+    pub(crate) msg: String,
 }
 
-fn err(code: &'static str, msg: impl Into<String>) -> S3Error {
+pub(crate) fn err(code: &'static str, msg: impl Into<String>) -> S3Error {
     S3Error {
         code,
         msg: msg.into(),
     }
 }
 
-fn internal(e: impl std::fmt::Display) -> S3Error {
+pub(crate) fn internal(e: impl std::fmt::Display) -> S3Error {
     err("InternalError", e.to_string())
 }
 
 impl S3Error {
-    fn status(&self) -> StatusCode {
+    pub(crate) fn status(&self) -> StatusCode {
         match self.code {
             "NoSuchBucket" | "NoSuchKey" | "NoSuchUpload" => StatusCode::NOT_FOUND,
             "AccessDenied"
@@ -174,7 +174,7 @@ impl IntoResponse for S3Error {
 }
 
 /// What a control plane refusal means to an S3 client.
-fn from_cp(e: anyhow::Error) -> S3Error {
+pub(crate) fn from_cp(e: anyhow::Error) -> S3Error {
     let msg = format!("{e:#}");
     let code = if msg.contains("no dataset") {
         "NoSuchBucket"
@@ -217,42 +217,66 @@ struct Cached {
 
 /// The caller of one request.
 #[derive(Clone)]
-struct Cred {
-    key: String,
-    token: Secret,
+pub(crate) struct Cred {
+    pub(crate) key: String,
+    pub(crate) token: Secret,
     signing_key: [u8; 32],
-    name: String,
-    role: AccessRole,
+    pub(crate) name: String,
+    pub(crate) role: AccessRole,
     signed: Signed,
+    /// A WebDAV sign-in (1.26), which signs in again this way instead of
+    /// with a signature.
+    pub(crate) relogin: Option<Arc<crate::dav::Login>>,
+}
+
+impl Cred {
+    /// A WebDAV caller (1.26): a ticket, or an S3 key's credential.
+    pub(crate) fn dav(
+        key: String,
+        token: Secret,
+        name: String,
+        role: AccessRole,
+        login: Arc<crate::dav::Login>,
+    ) -> Self {
+        Self {
+            key,
+            token,
+            signing_key: [0; 32],
+            name,
+            role,
+            signed: Signed::default(),
+            relogin: Some(login),
+        }
+    }
 }
 
 /// A bucket's objects: the files of the dataset's latest version.
-struct Listing {
-    name: String,
-    version: u32,
-    created_unix: u64,
+pub(crate) struct Listing {
+    pub(crate) name: String,
+    pub(crate) version: u32,
+    pub(crate) created_unix: u64,
     /// By key.
-    objects: Vec<Obj>,
+    pub(crate) objects: Vec<Obj>,
 }
 
-struct Obj {
-    key: String,
+pub(crate) struct Obj {
+    pub(crate) key: String,
     /// Its place in the collection.
-    index: u64,
-    size: u64,
-    hash: BlobHash,
-    meta: Option<S3Meta>,
+    pub(crate) index: u64,
+    pub(crate) size: u64,
+    pub(crate) hash: BlobHash,
+    pub(crate) meta: Option<S3Meta>,
 }
 
 impl Listing {
-    fn get(&self, key: &str) -> Option<&Obj> {
+    pub(crate) fn get(&self, key: &str) -> Option<&Obj> {
         self.objects
             .binary_search_by(|o| o.key.as_str().cmp(key))
             .ok()
             .map(|i| &self.objects[i])
     }
 
-    fn modified(&self, o: &Obj) -> u64 {
+    pub(crate) fn modified(&self, o: &Obj) -> u64 {
         o.meta
             .as_ref()
             .map_or(self.created_unix, |m| m.modified_unix)
@@ -263,7 +287,7 @@ impl Obj {
     /// The MD5 the gateway recorded when it wrote the object; otherwise
     /// part of its BLAKE3 hash, shaped like a multipart ETag so that
     /// clients do not take it for an MD5.
-    fn etag(&self) -> String {
+    pub(crate) fn etag(&self) -> String {
         match &self.meta {
             Some(m) => m.etag.clone(),
             None => format!("{}-1", data_encoding::HEXLOWER.encode(&self.hash[..16])),
@@ -271,7 +295,7 @@ impl Obj {
     }
 }
 
-type Change = (String, Option<(blobs::Hash, S3Meta)>);
+pub(crate) type Change = (String, Option<(blobs::Hash, S3Meta)>);
 type Listed = (Instant, Arc<Listing>);
 
 struct Waiter {
@@ -306,8 +330,8 @@ struct Upload {
 }
 
 /// The gateway's own file store.
-struct Cache {
-    store: blobs::FsStore,
+pub(crate) struct Cache {
+    pub(crate) store: blobs::FsStore,
     dir: PathBuf,
     /// Objects being read, or read lately (users, last use); each has a
     /// tag that keeps it from garbage collection.
@@ -322,7 +346,7 @@ impl Drop for Cache {
 }
 
 /// Keeps a blob from garbage collection while it is read.
-struct Hold {
+pub(crate) struct Hold {
     reading: Arc<Mutex<HashMap<blobs::Hash, (usize, Instant)>>>,
     hash: blobs::Hash,
 }
@@ -398,7 +422,7 @@ impl Cache {
         })
     }
 
-    async fn hold(&self, hash: blobs::Hash) -> Hold {
+    pub(crate) async fn hold(&self, hash: blobs::Hash) -> Hold {
         let new = {
             let mut r = self.reading.lock().unwrap();
             let e = r.entry(hash).or_insert((0, Instant::now()));
@@ -451,14 +475,14 @@ pub struct Gateway {
 }
 
 impl Gateway {
-    async fn cache(&self) -> Result<&Cache, S3Error> {
+    pub(crate) async fn cache(&self) -> Result<&Cache, S3Error> {
         self.cache
             .get_or_try_init(Cache::open)
             .await
             .map_err(|e| internal(format!("open the gateway's file store: {e:#}")))
     }
 
-    fn forget_listings(&self, bucket: &str) {
+    pub(crate) fn forget_listings(&self, bucket: &str) {
         self.listings
             .lock()
             .unwrap()
@@ -466,21 +490,21 @@ impl Gateway {
     }
 }
 
-fn now_unix() -> u64 {
+pub(crate) fn now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
 
-fn http_date(t: u64) -> String {
+pub(crate) fn http_date(t: u64) -> String {
     chrono::DateTime::from_timestamp(t as i64, 0)
         .unwrap_or_default()
         .format("%a, %d %b %Y %H:%M:%S GMT")
         .to_string()
 }
 
-fn iso_date(t: u64) -> String {
+pub(crate) fn iso_date(t: u64) -> String {
     chrono::DateTime::from_timestamp(t as i64, 0)
         .unwrap_or_default()
         .format("%Y-%m-%dT%H:%M:%S.000Z")
@@ -502,7 +526,7 @@ fn xml_response(status: StatusCode, body: String) -> Response {
 
 // -- authentication ----------------------------------------------------------
 
-async fn authenticate(st: &St, signed: Signed) -> Result<Cred, S3Error> {
+pub(crate) async fn authenticate(st: &St, signed: Signed) -> Result<Cred, S3Error> {
     let ck = (
         signed.key.clone(),
         signed.date.clone(),
@@ -541,6 +565,7 @@ async fn authenticate(st: &St, signed: Signed) -> Result<Cred, S3Error> {
             name: c.name,
             role: c.role,
             signed,
+            relogin: None,
         });
     }
     let resp = st
@@ -579,6 +604,7 @@ async fn authenticate(st: &St, signed: Signed) -> Result<Cred, S3Error> {
                 name,
                 role,
                 signed,
+                relogin: None,
             })
         }
         Ok(_) => Err(internal("unexpected response")),
@@ -616,9 +642,13 @@ fn auth_error(msg: &str) -> S3Error {
 
 /// An admin call as the request's caller, signing in again once when
 /// the control plane no longer knows the credential (a new leader).
-async fn call(st: &St, cred: &mut Cred, op: AdminOp) -> Result<AdminResponse, S3Error> {
+pub(crate) async fn call(st: &St, cred: &mut Cred, op: AdminOp) -> Result<AdminResponse, S3Error> {
     match st.backend.call(cred.token, op.clone()).await {
         Err(e) if format!("{e:#}").contains("invalid admin credentials") => {
+            if let Some(login) = cred.relogin.clone() {
+                *cred = crate::dav::relogin(st, &login).await?;
+                return st.backend.call(cred.token, op).await.map_err(from_cp);
+            }
             st.s3.creds.lock().unwrap().remove(&(
                 cred.key.clone(),
                 cred.signed.date.clone(),
@@ -1040,7 +1070,7 @@ async fn serve(
     }
 }
 
-fn check_key(key: &str) -> Result<(), S3Error> {
+pub(crate) fn check_key(key: &str) -> Result<(), S3Error> {
     if key.len() > 1024 {
         return Err(err("KeyTooLongError", "keys are limited to 1024 bytes"));
     }
@@ -1055,7 +1085,7 @@ fn check_key(key: &str) -> Result<(), S3Error> {
 // -- reading -------------------------------------------------------------------
 
 /// A bucket's objects; `None` when there is no such dataset.
-async fn listing(
+pub(crate) async fn listing(
     st: &St,
     cred: &mut Cred,
     bucket: &str,
@@ -1278,14 +1308,14 @@ async fn list_objects(
     Ok(xml_response(StatusCode::OK, x))
 }
 
-fn etag_matches(cond: &str, etag: &str) -> bool {
+pub(crate) fn etag_matches(cond: &str, etag: &str) -> bool {
     cond.split(',')
         .map(|c| c.trim().trim_start_matches("W/").trim_matches('"'))
         .any(|c| c == "*" || c == etag)
 }
 
 /// A `Range` header as `start..end`; `None` for the whole object.
-fn parse_range(h: Option<&str>, size: u64) -> Result<Option<(u64, u64)>, S3Error> {
+pub(crate) fn parse_range(h: Option<&str>, size: u64) -> Result<Option<(u64, u64)>, S3Error> {
     let Some(spec) = h.and_then(|h| h.trim().strip_prefix("bytes=")) else {
         return Ok(None);
     };
@@ -1322,7 +1352,7 @@ fn parse_range(h: Option<&str>, size: u64) -> Result<Option<(u64, u64)>, S3Error
     Ok(Some(range))
 }
 
-fn header_value(s: &str) -> Option<HeaderValue> {
+pub(crate) fn header_value(s: &str) -> Option<HeaderValue> {
     HeaderValue::from_str(s).ok()
 }
 
@@ -1447,7 +1477,11 @@ async fn get_object(
 }
 
 /// What an export yields of `start..end`.
-fn clip(item: blobs::ExportRangesItem, start: u64, end: u64) -> Option<std::io::Result<Bytes>> {
+pub(crate) fn clip(
+    item: blobs::ExportRangesItem,
+    start: u64,
+    end: u64,
+) -> Option<std::io::Result<Bytes>> {
     use blobs::ExportRangesItem as Item;
     match item {
         Item::Size(_) => None,
@@ -1466,7 +1500,12 @@ fn clip(item: blobs::ExportRangesItem, start: u64, end: u64) -> Option<std::io::
 
 /// Commits changes to a bucket (`None` removes a key), together with the
 /// other writes to it that arrive meanwhile. Returns the new version.
-async fn commit(st: &St, cred: &Cred, bucket: &str, changes: Vec<Change>) -> Result<u32, S3Error> {
+pub(crate) async fn commit(
+    st: &St,
+    cred: &Cred,
+    bucket: &str,
+    changes: Vec<Change>,
+) -> Result<u32, S3Error> {
     let (tx, rx) = oneshot::channel();
     let qk = (bucket.to_string(), cred.key.clone());
     let start = {
@@ -1510,7 +1549,10 @@ async fn committer(st: St, qk: (String, String)) {
 
 /// Why a key cannot go into a dataset next to the others: a file tree
 /// cannot have `a` both as a file and as a folder.
-fn folder_clash(files: &BTreeMap<String, blobs::Hash>, key: &str) -> Result<(), S3Error> {
+pub(crate) fn folder_clash(
+    files: &BTreeMap<String, blobs::Hash>,
+    key: &str,
+) -> Result<(), S3Error> {
     for (i, _) in key.match_indices('/') {
         if files.contains_key(&key[..i]) {
             return Err(err(

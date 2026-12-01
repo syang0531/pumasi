@@ -69,10 +69,16 @@ pub fn routes(uploads: axum::extract::DefaultBodyLimit) -> Router<St> {
         )
         .route("/storage/replication", post(storage::set_replication))
         .route("/storage/scrub", post(storage::scrub))
+        .route("/storage/settings", post(storage::set_default_settings))
+        .route("/storage/images", post(storage::set_images))
         .route("/storage/s3-keys", post(storage::create_key))
         .route("/storage/s3-keys/{id}/revoke", post(storage::revoke_key))
         .route("/storage/{name}", get(storage::versions))
         .route("/storage/{name}/remove", post(storage::remove))
+        .route(
+            "/storage/{name}/settings",
+            post(storage::set_dataset_settings),
+        )
         .route("/storage/{name}/download.zip", get(storage::download))
         .route("/cu", get(cu::page))
         .route("/cu/{action}", post(cu::action))

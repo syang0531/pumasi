@@ -468,6 +468,13 @@ async fn start_services(shared: &Arc<Shared>, store: Store) -> Result<Arc<Inner>
                         .state()
                         .expire_jobs(inner.config.keep_jobs, crate::state::now_unix());
                 }
+                // The private image cache's settings, and images past
+                // them (1.26), every 10 minutes.
+                if ticks % 1200 == 2 {
+                    let p = inner.state().image_cache_policy();
+                    inner.files.set_image_policy(p).await;
+                    inner.files.prune_images().await;
+                }
                 // Old audit entries, hourly when asked for (1.12).
                 if ticks % 7200 == 240 && !inner.config.keep_audit.is_zero() {
                     inner
@@ -1949,7 +1956,7 @@ async fn admin_call(inner: &Arc<Inner>, secret: &Secret, op: AdminOp, peer: &str
         .unwrap_or_else(|e| AdminResponse::Error(format!("{e:#}"))),
         Ok(op) => {
             let described = crate::audit::describe(&op);
-            let resp = match handle_store_admin(inner, op).await {
+            let resp = match handle_store_admin(inner, &caller, op).await {
                 Ok(r) => Ok(r),
                 Err(op) => handle_release_admin(inner, op).await,
             };
@@ -1973,7 +1980,14 @@ async fn admin_call(inner: &Arc<Inner>, secret: &Secret, op: AdminOp, peer: &str
             resp
         }
     };
-    access::scope(&caller, resp)
+    let shared = match (&caller, &resp) {
+        (
+            Caller::Submitter { account, .. },
+            AdminResponse::Datasets(_) | AdminResponse::StoreSettings(_),
+        ) => inner.state().datasets_shared_with(account),
+        _ => Default::default(),
+    };
+    access::scope_shared(&caller, resp, &shared)
 }
 
 /// [`AdminOp::MetricsWait`] (1.15): the metrics once a sample newer than
@@ -3185,10 +3199,38 @@ async fn upgrade_to_latest(
 
 async fn handle_store_admin(
     inner: &Arc<Inner>,
+    caller: &Caller,
     op: AdminOp,
 ) -> Result<Result<AdminResponse>, AdminOp> {
     let files = &inner.files;
     Ok(match op {
+        AdminOp::StoreSettings { name } => inner
+            .state()
+            .store_settings(name.as_deref())
+            .map(|v| AdminResponse::StoreSettings(Box::new(v))),
+        AdminOp::SetStoreSettings { name, patch } => {
+            let mut st = inner.state();
+            st.set_store_settings(name.as_deref(), &patch)
+                .and_then(|()| st.store_settings(name.as_deref()))
+                .map(|v| AdminResponse::StoreSettings(Box::new(v)))
+        }
+        AdminOp::StorePrune { name, dry_run } => inner
+            .state()
+            .prune_versions(name.as_deref(), dry_run, crate::state::now_unix())
+            .map(AdminResponse::Datasets),
+        AdminOp::SetImageCache(p) => {
+            let set = inner.state().set_image_cache_policy(p);
+            match set {
+                Ok(()) => {
+                    files.set_image_policy(p).await;
+                    inner
+                        .state()
+                        .store_settings(None)
+                        .map(|v| AdminResponse::StoreSettings(Box::new(v)))
+                }
+                Err(e) => Err(e),
+            }
+        }
         AdminOp::StoreUpload { uploader, root } => {
             async {
                 let who = endpoint_id(&uploader)?;
@@ -3294,7 +3336,15 @@ async fn handle_store_admin(
             .map(AdminResponse::Datasets),
         AdminOp::StoreOpen { reader, target } => (|| {
             let who = endpoint_id(&reader)?;
-            let (account, items) = inner.state().open_target(&target)?;
+            let (mut account, items) = inner.state().open_target(&target)?;
+            // A dataset shared with the caller (1.26): its downloads are
+            // the caller's, its storage stays the owner's.
+            if let Caller::Submitter {
+                account: reader, ..
+            } = caller
+            {
+                account = reader.clone();
+            }
             if let StoreTarget::Job { .. } = target {
                 anyhow::ensure!(!items.is_empty(), "the job has no outputs in the store");
             }

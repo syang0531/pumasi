@@ -29,6 +29,8 @@ crc32fast = "1"
 sha2.workspace = true
 md-5.workspace = true
 chrono.workspace = true
+# WebDAV (1.26): the XML of PROPFIND, PROPPATCH and LOCK bodies.
+quick-xml = "0.42"
 # HTTPS without a proxy (`--tls-cert`), on the same ring provider iroh uses.
 rustls.workspace = true
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }

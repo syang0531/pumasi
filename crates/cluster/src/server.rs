@@ -4049,6 +4049,7 @@ fn handle_admin(inner: &Inner, caller: &Caller, op: AdminOp) -> AdminResponse {
             Ok(AdminResponse::ScimView(Box::new(st.scim_view())))
         }
         AdminOp::ScimView => Ok(AdminResponse::ScimView(Box::new(inner.state().scim_view()))),
+        AdminOp::ScimAccess => Ok(AdminResponse::ScimAccess(inner.state().scim_access())),
         AdminOp::SsoGet => Ok(AdminResponse::Sso(Box::new(inner.state().sso_view()))),
         AdminOp::SsoSet(u) => Ok(AdminResponse::Sso(Box::new(inner.state().sso_update(*u)?))),
         other => anyhow::bail!(

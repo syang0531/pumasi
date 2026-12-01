@@ -211,6 +211,11 @@ pub fn short_group_name(dn: &str, base: &str) -> Option<String> {
     .then(|| v.to_string())
 }
 
+/// The account of a `submitter:@user` rule (1.28): each person their own,
+/// named after them and made on their first sign-in, or as soon as SCIM
+/// provisions them.
+pub const PERSONAL_ACCOUNT: &str = "@user";
+
 /// One rule: whoever `subject` matches gets `role`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoleMap {

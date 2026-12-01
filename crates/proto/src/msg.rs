@@ -1515,6 +1515,9 @@ pub enum AdminOp {
     HaStepDown {
         to: Option<String>,
     },
+    /// What each provisioned person gets now (admins;
+    /// [`AdminResponse::ScimAccess`]).
+    ScimAccess,
     /// The control plane's addresses as a ticket names them now
     /// ([`AdminResponse::Replicas`]), for any ticket: the CLI, dashboards
     /// and the API rewrite the tickets they keep when the replicas change.
@@ -1976,6 +1979,7 @@ pub enum AdminResponse {
     // 1.26 from here.
     StoreSettings(Box<crate::datasets::StoreSettingsView>),
     // 1.28 from here.
+    ScimAccess(Vec<crate::scim::ScimAccessView>),
     /// What a ticket made now would name ([`AdminOp::Replicas`]).
     Replicas {
         cluster: iroh::EndpointAddr,

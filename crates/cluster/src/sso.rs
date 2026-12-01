@@ -160,9 +160,15 @@ impl State {
                 c.ldap = l.map(|b| *b);
             }
             SsoUpdate::Map(m) => {
-                m.role.validate()?;
-                if let AccessRole::Submitter { account } = &m.role {
-                    self.ensure_account(account)?;
+                match &m.role {
+                    // Each person's own account, made when they come (1.28).
+                    AccessRole::Submitter { account }
+                        if account == pumasi_proto::sso::PERSONAL_ACCOUNT => {}
+                    AccessRole::Submitter { account } => {
+                        m.role.validate()?;
+                        self.ensure_account(account)?;
+                    }
+                    _ => m.role.validate()?,
                 }
                 match c.maps.iter_mut().find(|x| x.subject == m.subject) {
                     Some(x) => x.role = m.role,
@@ -221,6 +227,9 @@ impl State {
             self.audit(&actor, &action, &who.name, why.clone(), false);
             bail!("{why}");
         }
+        // The groups SCIM pushed count too (1.28).
+        let (who, key) = self.with_scim(who);
+        let who = &who;
         let Some(role) = role_for(&self.sso.config.maps, who) else {
             let actor = Actor {
                 name: who.name.clone(),
@@ -240,6 +249,7 @@ impl State {
                 who.name
             );
         };
+        let role = self.resolve_role(role, &key)?;
         let now = now_unix();
         // Forget expired tickets, and keep each person's newest sessions.
         let expired: Vec<_> = self

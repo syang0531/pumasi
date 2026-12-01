@@ -82,3 +82,13 @@ pub struct ScimView {
     pub users: Vec<ScimUserView>,
     pub groups: Vec<ScimGroupView>,
 }
+
+/// What a provisioned person gets now (1.28): the role the sign-in rules
+/// give them with the groups SCIM pushed, with their personal account.
+/// `None`: inactive, or no rule names them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScimAccessView {
+    pub user_name: String,
+    pub active: bool,
+    pub role: Option<crate::manage::AccessRole>,
+}

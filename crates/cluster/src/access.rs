@@ -129,7 +129,7 @@ fn op_name(op: &AdminOp) -> &'static str {
         Limit(_) => "share request limits (a dashboard's own ticket)",
         Scim(_) => "provision users",
         ScimTokenCreate { .. } | ScimTokenRevoke { .. } => "manage SCIM tokens",
-        ScimView => "read provisioned users",
+        ScimView | ScimAccess => "read provisioned users",
         FollowerRead(inner) => op_name(inner),
         ControlPlanes => "read the control plane replicas",
         ReleaseChunk { .. } => "download release binaries",

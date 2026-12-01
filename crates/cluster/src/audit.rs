@@ -744,7 +744,8 @@ pub fn describe(op: &AdminOp) -> Option<(&'static str, String, String)> {
         | GpuHealth
         | StoreSettings { .. }
         | AlertsKnown { .. }
-        | ScimView => return None,
+        | ScimView
+        | ScimAccess => return None,
         // Unwrapped before anything looks at it.
         FollowerRead(inner) => return describe(inner),
         // Logged by the prune itself, with what went.

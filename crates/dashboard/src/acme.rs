@@ -535,8 +535,8 @@ fn not_after(cert: &CertificateDer<'_>) -> Result<SystemTime> {
 
 fn fmt_time(t: SystemTime) -> String {
     let secs = t.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
-    chrono::DateTime::from_timestamp(secs, 0)
-        .map(|d| d.format("%Y-%m-%d %H:%M UTC").to_string())
+    jiff::Timestamp::from_second(secs)
+        .map(|d| d.strftime("%Y-%m-%d %H:%M UTC").to_string())
         .unwrap_or_default()
 }
 

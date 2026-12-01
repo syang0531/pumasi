@@ -8,7 +8,7 @@ license.workspace = true
 [dependencies]
 pumasi-proto.workspace = true
 anyhow.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

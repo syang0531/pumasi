@@ -23,7 +23,7 @@ tracing-subscriber.workspace = true
 clap.workspace = true
 iroh.workspace = true
 toml.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 blake3.workspace = true
 data-encoding.workspace = true
 # Asks for LDAP passwords without echoing them (`pumasi login --ldap`).

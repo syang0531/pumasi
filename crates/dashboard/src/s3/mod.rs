@@ -498,16 +498,16 @@ pub(crate) fn now_unix() -> u64 {
 }
 
 pub(crate) fn http_date(t: u64) -> String {
-    chrono::DateTime::from_timestamp(t as i64, 0)
+    jiff::Timestamp::from_second(t as i64)
         .unwrap_or_default()
-        .format("%a, %d %b %Y %H:%M:%S GMT")
+        .strftime("%a, %d %b %Y %H:%M:%S GMT")
         .to_string()
 }
 
 pub(crate) fn iso_date(t: u64) -> String {
-    chrono::DateTime::from_timestamp(t as i64, 0)
+    jiff::Timestamp::from_second(t as i64)
         .unwrap_or_default()
-        .format("%Y-%m-%dT%H:%M:%S.000Z")
+        .strftime("%Y-%m-%dT%H:%M:%S.000Z")
         .to_string()
 }
 

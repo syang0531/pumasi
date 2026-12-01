@@ -460,16 +460,16 @@ fn read_entries(path: &Path) -> Result<Vec<AuditEntry>> {
 /// The UNIX time `before` names: a duration ago, or a UTC date.
 fn cutoff(before: &str, now: u64) -> Result<u64> {
     let b = before.trim();
-    if let Ok(d) = chrono::NaiveDate::parse_from_str(b, "%Y-%m-%d") {
+    if let Ok(d) = jiff::civil::Date::strptime("%Y-%m-%d", b) {
         let t = d
-            .and_hms_opt(0, 0, 0)
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
             .context("bad date")?
-            .and_utc()
-            .timestamp();
+            .timestamp()
+            .as_second();
         return u64::try_from(t).context("a date before 1970");
     }
-    if let Ok(t) = chrono::DateTime::parse_from_rfc3339(b) {
-        return u64::try_from(t.timestamp()).context("a date before 1970");
+    if let Ok(t) = b.parse::<jiff::Timestamp>() {
+        return u64::try_from(t.as_second()).context("a date before 1970");
     }
     let ms = pumasi_proto::job::parse_duration_ms(b)
         .with_context(|| format!("--before {b:?}: a duration (365d) or a date (2026-01-01)"))?;

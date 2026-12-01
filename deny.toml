@@ -36,12 +36,11 @@ ignore = [
   # proc-macro-error). Nothing of theirs ships in the binary.
   { id = "RUSTSEC-2024-0436", reason = "build-time proc-macro via iroh, not ours to replace" },
   { id = "RUSTSEC-2024-0370", reason = "build-time proc-macro via iroh-blobs, not ours to replace" },
-  # chrono and chrono-tz marked unmaintained (no vulnerability). chrono
-  # also comes in through iroh-blobs, openraft and dcap-qvl, so dropping
-  # it needs them to move first; chrono-tz is ours (schedule time zones)
-  # and goes with a move to jiff. Kept until then, by the owner's choice.
-  { id = "RUSTSEC-2026-0543", reason = "unmaintained, no known vulnerability; also pulled in by iroh-blobs, openraft and dcap-qvl" },
-  { id = "RUSTSEC-2026-0555", reason = "unmaintained, no known vulnerability; to be replaced together with chrono (jiff)" },
+  # chrono marked unmaintained (no vulnerability). Pumasi's own code moved
+  # to jiff in 1.28 (chrono-tz is gone, and its exception with it), but
+  # chrono still comes in through iroh-blobs, tokio-rustls-acme and
+  # dcap-qvl; it goes when they move.
+  { id = "RUSTSEC-2026-0543", reason = "unmaintained, no known vulnerability; not used by Pumasi itself since 1.28, still pulled in by iroh-blobs, tokio-rustls-acme and dcap-qvl" },
   # curve25519-dalek 4 (AVX-512 scalar multiplication bug): 4.x builds its
   # AVX-512 IFMA backend only on a nightly compiler, and Pumasi is built on
   # stable. It comes in through jsonwebtoken -> ed25519-dalek 2, which needs

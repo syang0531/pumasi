@@ -315,9 +315,9 @@ async fn login(st: &St, login: Arc<Login>) -> Result<Cred, (bool, String)> {
     }
     // An S3 key: sign a string of our own with the secret the client gave,
     // and let the control plane check the signature as for any request.
-    let now = chrono::Utc::now();
-    let date = now.format("%Y%m%d").to_string();
-    let amz = now.format("%Y%m%dT%H%M%SZ").to_string();
+    let now = jiff::Timestamp::now();
+    let date = now.strftime("%Y%m%d").to_string();
+    let amz = now.strftime("%Y%m%dT%H%M%SZ").to_string();
     let region = "us-east-1";
     let sts = format!(
         "AWS4-HMAC-SHA256\n{amz}\n{date}/{region}/s3/aws4_request\n{}",

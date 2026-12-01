@@ -11,7 +11,11 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use chrono::{Datelike, Duration as ChronoDuration, NaiveDate, NaiveDateTime, TimeZone, Timelike};
+use jiff::{
+    Timestamp, ToSpan,
+    civil::{Date, DateTime},
+    tz::{AmbiguousOffset, TimeZone},
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -1295,9 +1299,9 @@ impl FromStr for Cron {
 }
 
 impl Cron {
-    fn day_matches(&self, d: NaiveDate) -> bool {
+    fn day_matches(&self, d: Date) -> bool {
         let dom = self.days & (1 << d.day()) != 0;
-        let dow = self.weekdays & (1 << d.weekday().num_days_from_sunday()) != 0;
+        let dow = self.weekdays & (1 << d.weekday().to_sunday_zero_offset()) != 0;
         match (self.any_day, self.any_weekday) {
             (true, true) => true,
             (true, false) => dow,
@@ -1308,10 +1312,13 @@ impl Cron {
     }
 
     /// The first time after `after` (a unix time) that matches, in `tz`.
-    pub fn next_after<Tz: TimeZone>(&self, after: i64, tz: &Tz) -> Option<i64> {
-        let start = tz.timestamp_opt(after, 0).single()?.naive_local();
-        let mut t: NaiveDateTime =
-            start.date().and_hms_opt(start.hour(), start.minute(), 0)? + ChronoDuration::minutes(1);
+    pub fn next_after(&self, after: i64, tz: &TimeZone) -> Option<i64> {
+        let start = tz.to_datetime(Timestamp::from_second(after).ok()?);
+        let mut t: DateTime = start
+            .date()
+            .at(start.hour(), start.minute(), 0, 0)
+            .checked_add(1.minute())
+            .ok()?;
         // Far more than a leap-day-on-a-weekday schedule needs.
         for _ in 0..200_000 {
             if self.months & (1 << t.month()) == 0 {
@@ -1320,25 +1327,25 @@ impl Cron {
                 } else {
                     (t.year(), t.month() + 1)
                 };
-                t = NaiveDate::from_ymd_opt(y, m, 1)?.and_hms_opt(0, 0, 0)?;
+                t = Date::new(y, m, 1).ok()?.at(0, 0, 0, 0);
                 continue;
             }
             if !self.day_matches(t.date()) {
-                t = t.date().succ_opt()?.and_hms_opt(0, 0, 0)?;
+                t = t.date().tomorrow().ok()?.at(0, 0, 0, 0);
                 continue;
             }
             if self.hours & (1 << t.hour()) == 0 {
-                t = t.date().and_hms_opt(t.hour(), 0, 0)? + ChronoDuration::hours(1);
+                t = t.date().at(t.hour(), 0, 0, 0).checked_add(1.hour()).ok()?;
                 continue;
             }
             if self.minutes & (1 << t.minute()) == 0 {
-                t += ChronoDuration::minutes(1);
+                t = t.checked_add(1.minute()).ok()?;
                 continue;
             }
-            match tz.from_local_datetime(&t).earliest() {
-                Some(dt) if dt.timestamp() > after => return Some(dt.timestamp()),
+            match earliest(tz, t) {
+                Some(ts) if ts.as_second() > after => return Some(ts.as_second()),
                 // In a daylight saving gap, or folded back before `after`.
-                _ => t += ChronoDuration::minutes(1),
+                _ => t = t.checked_add(1.minute()).ok()?,
             }
         }
         None
@@ -1346,7 +1353,7 @@ impl Cron {
 
     /// [`Self::next_after`] in the machine's local time.
     pub fn next_local(&self, after: i64) -> Option<i64> {
-        self.next_after(after, &chrono::Local)
+        self.next_after(after, &TimeZone::system())
     }
 
     /// [`Self::next_after`] in the IANA time zone `tz` (`Asia/Seoul`), or
@@ -1355,9 +1362,20 @@ impl Cron {
     pub fn next_in(&self, after: i64, tz: Option<&str>) -> Option<i64> {
         match tz {
             None => self.next_local(after),
-            Some(name) => self.next_after(after, &name.parse::<chrono_tz::Tz>().ok()?),
+            Some(name) => self.next_after(after, &TimeZone::get(name).ok()?),
         }
     }
+}
+
+/// The first instant a wall clock time `t` names in `tz`: `None` in a
+/// daylight saving gap, the earlier one when the clock folds back.
+pub fn earliest(tz: &TimeZone, t: DateTime) -> Option<Timestamp> {
+    let offset = match tz.to_ambiguous_timestamp(t).offset() {
+        AmbiguousOffset::Unambiguous { offset } => offset,
+        AmbiguousOffset::Fold { before, .. } => before,
+        AmbiguousOffset::Gap { .. } => return None,
+    };
+    offset.to_timestamp(t).ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -1727,33 +1745,20 @@ impl DateTimeValue {
 /// (local), `2026-12-01` (local midnight), to unix seconds.
 pub fn parse_until(text: &str) -> Result<u64> {
     let t = text.trim();
-    if let Ok(d) = chrono::DateTime::parse_from_rfc3339(t) {
-        return Ok(d.timestamp().max(0) as u64);
-    }
     let with_t = t.replacen(' ', "T", 1);
-    for f in ["%Y-%m-%dT%H:%M%:z", "%Y-%m-%dT%H:%M%#z"] {
-        if let Ok(d) = chrono::DateTime::parse_from_str(&with_t, f) {
-            return Ok(d.timestamp().max(0) as u64);
-        }
+    // With an offset (`Z`, `+09:00`, `+0900`, `+09`): that instant.
+    if let Ok(d) = with_t.parse::<Timestamp>() {
+        return Ok(d.as_second().max(0) as u64);
     }
-    let naive = [
-        "%Y-%m-%dT%H:%M:%S%.f",
-        "%Y-%m-%dT%H:%M:%S",
-        "%Y-%m-%dT%H:%M",
-    ]
-    .iter()
-    .find_map(|f| NaiveDateTime::parse_from_str(&with_t, f).ok())
-    .or_else(|| {
-        NaiveDate::parse_from_str(t, "%Y-%m-%d")
-            .ok()
-            .and_then(|d| d.and_hms_opt(0, 0, 0))
-    })
-    .with_context(|| format!("{t:?} is not a date and time like 2026-12-01T09:00:00+09:00"))?;
-    let local = chrono::Local
-        .from_local_datetime(&naive)
-        .earliest()
+    // Without one: this machine's local time.
+    let naive = with_t
+        .parse::<DateTime>()
+        .ok()
+        .or_else(|| t.parse::<Date>().ok().map(|d| d.at(0, 0, 0, 0)))
+        .with_context(|| format!("{t:?} is not a date and time like 2026-12-01T09:00:00+09:00"))?;
+    let local = earliest(&TimeZone::system(), naive)
         .with_context(|| format!("{t:?} does not exist in this time zone"))?;
-    Ok(local.timestamp().max(0) as u64)
+    Ok(local.as_second().max(0) as u64)
 }
 
 /// `[alerts]`: each rule a duration, percentage or number as text or
@@ -2420,7 +2425,6 @@ pub fn kept_job() -> JobSubmission {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{FixedOffset, Utc};
 
     #[test]
     fn schedules_carry_allow_lists_and_retries() {
@@ -2792,18 +2796,20 @@ mod tests {
     }
 
     fn at(s: &str) -> i64 {
-        NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M")
+        DateTime::strptime("%Y-%m-%d %H:%M", s)
             .unwrap()
-            .and_utc()
+            .to_zoned_datetime(TimeZone::UTC)
+            .unwrap()
             .timestamp()
+            .as_second()
     }
 
     fn next(cron: &str, from: &str) -> String {
         let c: Cron = cron.parse().unwrap();
-        let t = c.next_after(at(from), &Utc).unwrap();
-        Utc.timestamp_opt(t, 0)
+        let t = c.next_after(at(from), &TimeZone::UTC).unwrap();
+        Timestamp::from_second(t)
             .unwrap()
-            .format("%Y-%m-%d %H:%M")
+            .strftime("%Y-%m-%d %H:%M")
             .to_string()
     }
 
@@ -2837,10 +2843,43 @@ mod tests {
             assert!(bad.parse::<Cron>().is_err(), "{bad:?}");
         }
         // In a fixed time zone (Seoul): 03:00 there is 18:00 UTC the day before.
-        let kst = FixedOffset::east_opt(9 * 3600).unwrap();
+        let kst = TimeZone::fixed(jiff::tz::offset(9));
         let c: Cron = "0 3 * * *".parse().unwrap();
         let t = c.next_after(at("2026-11-05 08:57"), &kst).unwrap();
         assert_eq!(t, at("2026-11-05 18:00"));
+    }
+
+    #[test]
+    fn until_times_and_time_zones() {
+        let utc = |s: &str| at(s) as u64;
+        assert_eq!(
+            parse_until("2026-12-01T09:00:00+09:00").unwrap(),
+            utc("2026-12-01 00:00")
+        );
+        assert_eq!(parse_until("2026-12-01T09:00Z").unwrap(), utc("2026-12-01 09:00"));
+        assert_eq!(parse_until("2026-12-01 09:00+0900").unwrap(), utc("2026-12-01 00:00"));
+        assert_eq!(parse_until("2026-12-01 09:00+09").unwrap(), utc("2026-12-01 00:00"));
+        for local in ["2026-12-01", "2026-12-01 09:00", "2026-12-01T09:00:30.5"] {
+            assert!(parse_until(local).is_ok(), "{local}");
+        }
+        assert!(parse_until("tomorrow").is_err());
+        // New York skips 02:00-03:00 on 2026-03-08: a 02:30 schedule runs
+        // the next day (02:30 EDT is 06:30 UTC).
+        let c: Cron = "30 2 * * *".parse().unwrap();
+        let t = c
+            .next_in(at("2026-03-08 05:00"), Some("America/New_York"))
+            .unwrap();
+        assert_eq!(t, at("2026-03-09 06:30"));
+        // And repeats 01:00-02:00 on 2026-11-01: a 01:30 schedule runs once,
+        // at the first one (EDT, 05:30 UTC).
+        let c: Cron = "30 1 * * *".parse().unwrap();
+        let t = c
+            .next_in(at("2026-11-01 04:00"), Some("America/New_York"))
+            .unwrap();
+        assert_eq!(t, at("2026-11-01 05:30"));
+        assert!(c.next_in(0, Some("Mars/Olympus_Mons")).is_none());
+        assert!(crate::sched::validate_tz("Asia/Seoul").is_ok());
+        assert!(crate::sched::validate_tz("Mars/Olympus_Mons").is_err());
     }
 
     #[test]

@@ -1178,10 +1178,14 @@ impl DatasetBody {
     }
 }
 
-async fn change_settings(st: St, a: Api, name: Option<String>, body: &[u8]) -> Response {
-    let patch = serde_json::from_slice::<DatasetBody>(body)
-        .map_err(anyhow::Error::from)
-        .and_then(DatasetBody::patch);
+/// The body of a settings change; a malformed one is a 400 with serde's
+/// reason, like the other forms of bad input.
+type SettingsBody = Result<Json<DatasetBody>, axum::extract::rejection::JsonRejection>;
+
+async fn change_settings(st: St, a: Api, name: Option<String>, body: SettingsBody) -> Response {
+    let patch = body
+        .map_err(|e| anyhow::anyhow!(e.body_text()))
+        .and_then(|Json(b)| b.patch());
     match patch {
         Ok(patch) => {
             simple(
@@ -1202,18 +1206,14 @@ async fn patch_dataset_settings(
     axum::extract::State(st): S,
     a: Api,
     Path(name): Path<String>,
-    body: axum::body::Bytes,
+    body: SettingsBody,
 ) -> Response {
-    change_settings(st, a, Some(name), &body).await
+    change_settings(st, a, Some(name), body).await
 }
 
 /// The cluster's default retention (`{"keep": ...}` only).
-async fn set_default_keep(
-    axum::extract::State(st): S,
-    a: Api,
-    body: axum::body::Bytes,
-) -> Response {
-    change_settings(st, a, None, &body).await
+async fn set_default_keep(axum::extract::State(st): S, a: Api, body: SettingsBody) -> Response {
+    change_settings(st, a, None, body).await
 }
 
 async fn set_image_cache(

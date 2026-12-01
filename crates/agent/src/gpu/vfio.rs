@@ -44,6 +44,12 @@ fn driver_in(root: &Path, pci: &str) -> Option<String> {
     link.file_name().map(|n| n.to_string_lossy().into_owned())
 }
 
+/// PCI vendors whose display controllers only draw a console: emulated
+/// VGA in virtual machines (QEMU/Bochs, Cirrus, VMware, VirtualBox,
+/// Hyper-V) and server BMCs (ASPEED, Matrox G200). They run no compute
+/// or WebGPU work, so they are not GPUs here (1.28).
+const FRAMEBUFFER_ONLY: [u16; 7] = [0x1234, 0x1013, 0x15ad, 0x80ee, 0x1414, 0x1a03, 0x102b];
+
 /// Display controllers (PCI class 0x03) other than NVIDIA ones NVML
 /// already listed; NVIDIA GPUs appear here when bound to `vfio-pci`.
 pub fn pci_gpus() -> Vec<GpuInfo> {
@@ -69,6 +75,9 @@ fn pci_gpus_in(root: &Path, kfd: &Path) -> Vec<GpuInfo> {
             continue;
         }
         let vendor_id = hex(dev.join("vendor")).unwrap_or(0) as u16;
+        if FRAMEBUFFER_ONLY.contains(&vendor_id) {
+            continue;
+        }
         let device_id = hex(dev.join("device")).unwrap_or(0) as u16;
         let vendor = GpuVendor::from_pci(vendor_id);
         let driver = driver_in(root, &addr).unwrap_or_default();
@@ -347,6 +356,16 @@ mod tests {
             "0x1002",
             Some("amdgpu"),
             "14",
+        );
+        // A virtual machine's emulated VGA and a server BMC's are no GPUs.
+        fake_dev(&root, "0000:00:02.0", "0x030000", "0x1234", None, "1");
+        fake_dev(
+            &root,
+            "0000:03:00.0",
+            "0x030000",
+            "0x1a03",
+            Some("ast"),
+            "15",
         );
         let err = ready_in(&root, &devv, "0000:01:00.0").unwrap_err();
         assert!(err.contains("0000:01:00.1"), "{err}");

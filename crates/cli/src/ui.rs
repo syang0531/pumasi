@@ -315,7 +315,7 @@ pub async fn run_until(
             {
                 p.clone()
             }
-            _ => return std::future::pending::<std::convert::Infallible>().await,
+            _ => match std::future::pending::<std::convert::Infallible>().await {},
         };
         loop {
             tokio::time::sleep(crate::FOLLOW_EVERY).await;

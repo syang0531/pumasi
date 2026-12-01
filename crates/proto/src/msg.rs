@@ -1507,6 +1507,21 @@ pub enum AdminOp {
     /// Sets how the control plane keeps the private images it pulled.
     /// Answers like [`AdminOp::StoreSettings`] without a name.
     SetImageCache(crate::datasets::ImageCachePolicy),
+    // 1.28 from here.
+    /// Hands control plane leadership to another replica (`to`: its
+    /// endpoint id or a prefix; else the most up-to-date voting follower).
+    /// Answers with the replicas once another one leads
+    /// ([`AdminResponse::Ha`]); this replica follows from then on.
+    HaStepDown {
+        to: Option<String>,
+    },
+    /// What each provisioned person gets now (admins;
+    /// [`AdminResponse::ScimAccess`]).
+    ScimAccess,
+    /// The control plane's addresses as a ticket names them now
+    /// ([`AdminResponse::Replicas`]), for any ticket: the CLI, dashboards
+    /// and the API rewrite the tickets they keep when the replicas change.
+    Replicas,
 }
 
 /// The longest [`AdminOp::JobWait`] and [`AdminOp::LogsWait`] (1.19):
@@ -1963,6 +1978,13 @@ pub enum AdminResponse {
     GpuHealth(Box<crate::gpuwatch::GpuHealthView>),
     // 1.26 from here.
     StoreSettings(Box<crate::datasets::StoreSettingsView>),
+    // 1.28 from here.
+    ScimAccess(Vec<crate::scim::ScimAccessView>),
+    /// What a ticket made now would name ([`AdminOp::Replicas`]).
+    Replicas {
+        cluster: iroh::EndpointAddr,
+        replicas: Vec<iroh::EndpointAddr>,
+    },
 }
 
 /// One task of a job: the node it ran on by name, and how long each part

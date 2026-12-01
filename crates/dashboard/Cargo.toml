@@ -28,7 +28,7 @@ crc32fast = "1"
 # The S3 gateway (1.8): payload hashes, MD5 ETags, HTTP dates.
 sha2.workspace = true
 md-5.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 # WebDAV (1.26): the XML of PROPFIND, PROPPATCH and LOCK bodies.
 quick-xml = "0.42"
 # HTTPS without a proxy (`--tls-cert`), on the same ring provider iroh uses.
@@ -36,6 +36,8 @@ rustls.workspace = true
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 # Certificates from Let's Encrypt or another ACME server (`--acme`, 1.19).
 tokio-rustls-acme = { version = "0.9", default-features = false }
+# DNS-01 through Cloudflare's API (1.28).
+reqwest.workspace = true
 rcgen.workspace = true
 ring.workspace = true
 x509-cert.workspace = true

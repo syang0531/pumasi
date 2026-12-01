@@ -5,7 +5,9 @@
 //! HTTPS port (the CA connects to port 443 of the name, so the dashboard
 //! listens there or behind a port forward), or with HTTP-01 on a small
 //! plain HTTP listener (port 80) that answers challenge requests and
-//! sends everything else to HTTPS.
+//! sends everything else to HTTPS, or (1.28) with DNS-01: a TXT record
+//! through Cloudflare's API or an RFC 2136 update ([`crate::acme_dns`]),
+//! the only way to a wildcard certificate.
 //!
 //! The account key, the certificate and its key are kept in the home
 //! (`acme/`), so a restart does not order again. The certificate is
@@ -60,6 +62,8 @@ pub enum Challenge {
     TlsAlpn,
     /// HTTP-01, on a plain HTTP listener of its own.
     Http,
+    /// DNS-01, a TXT record in the zone ([`AcmeConfig::dns`]; 1.28).
+    Dns,
 }
 
 impl std::str::FromStr for Challenge {
@@ -69,7 +73,8 @@ impl std::str::FromStr for Challenge {
         match s {
             "tls-alpn-01" | "tls-alpn" | "tls" => Ok(Self::TlsAlpn),
             "http-01" | "http" => Ok(Self::Http),
-            _ => bail!("unknown ACME challenge {s:?}: use tls-alpn-01 or http-01"),
+            "dns-01" | "dns" => Ok(Self::Dns),
+            _ => bail!("unknown ACME challenge {s:?}: use tls-alpn-01, http-01 or dns-01"),
         }
     }
 }
@@ -89,6 +94,8 @@ pub struct AcmeConfig {
     pub challenge: Challenge,
     /// Where the HTTP-01 listener binds (with [`Challenge::Http`]).
     pub http_listen: SocketAddr,
+    /// Where DNS-01 puts its records (with [`Challenge::Dns`]).
+    pub dns: Option<crate::acme_dns::DnsSettings>,
 }
 
 /// Serves the current certificate, and the challenge certificates to a
@@ -120,6 +127,8 @@ pub struct Acme {
     server: Arc<rustls::ServerConfig>,
     /// HTTP-01 key authorizations by token.
     tokens: Mutex<HashMap<String, String>>,
+    /// DNS-01 records added for the order under way.
+    added: Mutex<Vec<crate::acme_dns::Added>>,
     /// When the current certificate expires.
     not_after: Mutex<Option<SystemTime>>,
 }
@@ -139,7 +148,23 @@ impl Acme {
                     && d.parse::<std::net::IpAddr>().is_err(),
                 "--acme {d:?}: give a DNS name such as pumasi.example.com"
             );
+            if let Some(base) = d.strip_prefix("*.") {
+                anyhow::ensure!(
+                    !base.contains('*') && base.contains('.'),
+                    "--acme {d:?}: a wildcard is one `*.` in front of a name such as example.com"
+                );
+                anyhow::ensure!(
+                    config.challenge == Challenge::Dns,
+                    "--acme {d:?}: a wildcard certificate needs --acme-challenge dns-01"
+                );
+            } else {
+                anyhow::ensure!(!d.contains('*'), "--acme {d:?}: `*` only as `*.` in front");
+            }
         }
+        anyhow::ensure!(
+            config.challenge != Challenge::Dns || config.dns.is_some(),
+            "--acme-challenge dns-01 needs --acme-dns (cloudflare or rfc2136://SERVER)"
+        );
         let mut roots = pumasi_proto::registry::root_certs();
         if let Some(ca) = &config.ca {
             for cert in CertificateDer::pem_file_iter(ca)
@@ -170,6 +195,7 @@ impl Acme {
             client: Arc::new(client),
             server: Arc::new(server),
             tokens: Mutex::default(),
+            added: Mutex::default(),
             not_after: Mutex::default(),
         });
         if let Err(e) = acme.load() {
@@ -188,9 +214,14 @@ impl Acme {
         *self.not_after.lock().unwrap()
     }
 
-    /// The main name, for the URL to print.
+    /// The main name, for the URL to print: the first that is not a
+    /// wildcard.
     pub fn domain(&self) -> &str {
-        &self.config.domains[0]
+        self.config
+            .domains
+            .iter()
+            .find(|d| !d.starts_with("*."))
+            .unwrap_or(&self.config.domains[0])
     }
 
     /// Orders a certificate when there is none or it expires within 30
@@ -199,7 +230,7 @@ impl Acme {
     pub async fn run(self: Arc<Self>) -> Result<()> {
         let _http = match self.config.challenge {
             Challenge::Http => Some(self.clone().serve_http().await?),
-            Challenge::TlsAlpn => None,
+            Challenge::TlsAlpn | Challenge::Dns => None,
         };
         let mut retry = RETRY_FIRST;
         loop {
@@ -335,59 +366,75 @@ impl Acme {
         let mut asked: Vec<String> = Vec::new();
         let mut key_pem: Option<String> = None;
         let mut wait = Duration::from_millis(250);
-        let result = loop {
-            match order.status.clone() {
-                OrderStatus::Pending => {
-                    for auth_url in &order.authorizations {
-                        if asked.contains(auth_url) {
-                            continue;
-                        }
-                        let auth = retry_nonce(|| account.auth(cc, auth_url)).await?;
-                        match auth.status {
-                            AuthStatus::Valid => {}
-                            AuthStatus::Pending => {
-                                let challenge_url = self.prepare(&account, &auth, &thumbprint)?;
-                                retry_nonce(|| account.challenge(cc, &challenge_url)).await?;
+        // In a block of its own, so the answers are cleared however it ends.
+        let result: Result<(String, String)> = async {
+            loop {
+                match order.status.clone() {
+                    OrderStatus::Pending => {
+                        // Every answer in place first, then the CA asked to
+                        // look: DNS-01 records take a moment to reach the
+                        // zone's servers.
+                        let mut ready = Vec::new();
+                        for auth_url in &order.authorizations {
+                            if asked.contains(auth_url) {
+                                continue;
                             }
-                            _ => break_invalid(&auth)?,
+                            let auth = retry_nonce(|| account.auth(cc, auth_url)).await?;
+                            match auth.status {
+                                AuthStatus::Valid => {}
+                                AuthStatus::Pending => {
+                                    ready.push(self.prepare(&account, &auth, &thumbprint).await?);
+                                }
+                                _ => break_invalid(&auth)?,
+                            }
+                            asked.push(auth_url.clone());
                         }
-                        asked.push(auth_url.clone());
+                        if let (false, Some(dns)) = (ready.is_empty(), &self.config.dns)
+                            && self.config.challenge == Challenge::Dns
+                        {
+                            tokio::time::sleep(dns.wait).await;
+                        }
+                        for url in ready {
+                            retry_nonce(|| account.challenge(cc, &url)).await?;
+                        }
+                    }
+                    OrderStatus::Ready => {
+                        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+                        let mut params =
+                            rcgen::CertificateParams::new(self.config.domains.clone())?;
+                        params.distinguished_name = rcgen::DistinguishedName::new();
+                        let csr = params.serialize_request(&key)?;
+                        let csr = csr.der().to_vec();
+                        order = retry_nonce(|| account.finalize(cc, &order.finalize, csr.clone()))
+                            .await
+                            .context("finalize the ACME order")?;
+                        key_pem = Some(key.serialize_pem());
+                        continue;
+                    }
+                    OrderStatus::Processing => {}
+                    OrderStatus::Valid { certificate } => {
+                        let chain = retry_nonce(|| account.certificate(cc, &certificate))
+                            .await
+                            .context("download the certificate")?;
+                        let key = key_pem.take().context("the order was already finished")?;
+                        break Ok((chain, key));
+                    }
+                    OrderStatus::Invalid => {
+                        break Err(self.why_invalid(&account, &order).await);
                     }
                 }
-                OrderStatus::Ready => {
-                    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
-                    let mut params = rcgen::CertificateParams::new(self.config.domains.clone())?;
-                    params.distinguished_name = rcgen::DistinguishedName::new();
-                    let csr = params.serialize_request(&key)?;
-                    let csr = csr.der().to_vec();
-                    order = retry_nonce(|| account.finalize(cc, &order.finalize, csr.clone()))
-                        .await
-                        .context("finalize the ACME order")?;
-                    key_pem = Some(key.serialize_pem());
-                    continue;
-                }
-                OrderStatus::Processing => {}
-                OrderStatus::Valid { certificate } => {
-                    let chain = retry_nonce(|| account.certificate(cc, &certificate))
-                        .await
-                        .context("download the certificate")?;
-                    let key = key_pem.take().context("the order was already finished")?;
-                    break Ok((chain, key));
-                }
-                OrderStatus::Invalid => {
-                    break Err(self.why_invalid(&account, &order).await);
-                }
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(Duration::from_secs(3));
+                order = retry_nonce(|| account.order(cc, &url)).await?;
             }
-            tokio::time::sleep(wait).await;
-            wait = (wait * 2).min(Duration::from_secs(3));
-            order = retry_nonce(|| account.order(cc, &url)).await?;
-        };
-        self.alpn_clear();
+        }
+        .await;
+        self.alpn_clear().await;
         result
     }
 
     /// Sets up the answer to one authorization; returns the challenge URL.
-    fn prepare(&self, account: &Account, auth: &Auth, thumbprint: &str) -> Result<String> {
+    async fn prepare(&self, account: &Account, auth: &Auth, thumbprint: &str) -> Result<String> {
         let Identifier::Dns(name) = &auth.identifier;
         match self.config.challenge {
             Challenge::TlsAlpn => {
@@ -413,12 +460,35 @@ impl Acme {
                 );
                 Ok(challenge.url.clone())
             }
+            Challenge::Dns => {
+                let challenge = auth
+                    .challenges
+                    .iter()
+                    .find(|c| c.typ == ChallengeType::Dns01)
+                    .with_context(|| format!("{name}: the CA offers no dns-01 challenge"))?;
+                let dns = self.config.dns.as_ref().context("no DNS provider")?;
+                let record = crate::acme_dns::record_name(name);
+                let value = crate::acme_dns::txt_value(&challenge.token, thumbprint);
+                let added = dns.provider.add(&record, &value).await?;
+                tracing::info!(%record, provider = ?dns.provider, "added the ACME DNS-01 record");
+                self.added.lock().unwrap().push(added);
+                Ok(challenge.url.clone())
+            }
         }
     }
 
-    fn alpn_clear(&self) {
+    /// Takes the challenge answers away once an order is done.
+    async fn alpn_clear(&self) {
         self.resolver.alpn.lock().unwrap().clear();
         self.tokens.lock().unwrap().clear();
+        let added = std::mem::take(&mut *self.added.lock().unwrap());
+        if let Some(dns) = &self.config.dns {
+            for a in added {
+                if let Err(e) = dns.provider.remove(&a).await {
+                    tracing::warn!("could not remove the ACME DNS-01 record: {e:#}");
+                }
+            }
+        }
     }
 
     /// Why an order failed, from its authorizations.
@@ -535,8 +605,8 @@ fn not_after(cert: &CertificateDer<'_>) -> Result<SystemTime> {
 
 fn fmt_time(t: SystemTime) -> String {
     let secs = t.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
-    chrono::DateTime::from_timestamp(secs, 0)
-        .map(|d| d.format("%Y-%m-%d %H:%M UTC").to_string())
+    jiff::Timestamp::from_second(secs)
+        .map(|d| d.strftime("%Y-%m-%d %H:%M UTC").to_string())
         .unwrap_or_default()
 }
 
@@ -567,7 +637,8 @@ mod tests {
             "tls-alpn-01".parse::<Challenge>().unwrap(),
             Challenge::TlsAlpn
         );
-        assert!("dns-01".parse::<Challenge>().is_err());
+        assert_eq!("dns-01".parse::<Challenge>().unwrap(), Challenge::Dns);
+        assert!("dns-02".parse::<Challenge>().is_err());
     }
 
     #[test]
@@ -580,8 +651,26 @@ mod tests {
             cache: std::env::temp_dir(),
             challenge: Challenge::TlsAlpn,
             http_listen: "127.0.0.1:0".parse().unwrap(),
+            dns: None,
         };
         assert!(Acme::new(config("192.0.2.1")).is_err());
+        // A wildcard only with DNS-01, and DNS-01 only with a provider.
+        assert!(Acme::new(config("*.example.com")).is_err());
+        let mut dns = config("*.example.com");
+        dns.challenge = Challenge::Dns;
+        assert!(Acme::new(dns).is_err());
+        let mut dns = config("*.example.com");
+        dns.challenge = Challenge::Dns;
+        dns.dns = Some(crate::acme_dns::DnsSettings {
+            provider: crate::acme_dns::DnsProvider::Cloudflare {
+                token: "t".into(),
+                api: crate::acme_dns::CLOUDFLARE_API.into(),
+            },
+            wait: Duration::ZERO,
+        });
+        let a = Acme::new(dns).unwrap();
+        assert_eq!(a.domain(), "*.example.com");
+        assert!(Acme::new(config("a.*.example.com")).is_err());
         assert!(Acme::new(config("localhost")).is_err());
         assert!(Acme::new(config("pumasi.example.com")).is_ok());
     }
@@ -594,8 +683,9 @@ mod tests {
         assert_eq!(back.secret_pkcs8_der(), &key[..]);
     }
 
-    /// Orders certificates from a local Pebble server with both
-    /// challenges, when `PEBBLE` and `PEBBLE_CHALLTESTSRV` name its
+    /// Orders certificates from a local Pebble server with every
+    /// challenge (DNS-01 through stand-ins for Cloudflare's API and an
+    /// RFC 2136 server, for wildcard names), when `PEBBLE` and `PEBBLE_CHALLTESTSRV` name its
     /// binaries (CI builds them; elsewhere the test passes without
     /// running).
     #[tokio::test]
@@ -625,7 +715,7 @@ mod tests {
                 .unwrap()
                 .port()
         };
-        let (api, mgmt, http, tls) = (free(), free(), free(), free());
+        let (api, mgmt, http, tls, chall) = (free(), free(), free(), free(), free());
         let dns_port = std::net::UdpSocket::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -645,7 +735,7 @@ mod tests {
         let mut dns = tokio::process::Command::new(dns)
             .args(["-defaultIPv4", "127.0.0.1", "-defaultIPv6", ""])
             .args(["-dns01", &format!("127.0.0.1:{dns_port}")])
-            .args(["-management", &format!("127.0.0.1:{}", free())])
+            .args(["-management", &format!("127.0.0.1:{chall}")])
             .args(["-http01", "", "-https01", "", "-tlsalpn01", "", "-doh", ""])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -673,18 +763,84 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         let root = pebble_root(&dir.join("api.pem"), mgmt).await;
-        for (challenge, name) in [
-            (Challenge::TlsAlpn, "alpn.pumasi.test"),
-            (Challenge::Http, "http.pumasi.test"),
+        // DNS-01: the stand-ins put the records in pebble-challtestsrv,
+        // whose DNS server Pebble asks.
+        let chall = format!("http://127.0.0.1:{chall}");
+        let (cf_api, _cf) = cloudflare_stand_in(chall.clone()).await;
+        let (rfc_addr, _rfc) = rfc2136_stand_in(chall.clone(), b"0123456789abcdef".to_vec()).await;
+        let cloudflare = |token: &str| crate::acme_dns::DnsSettings {
+            provider: crate::acme_dns::DnsProvider::Cloudflare {
+                token: token.into(),
+                api: cf_api.clone(),
+            },
+            wait: Duration::ZERO,
+        };
+        let rfc2136 = |key: &[u8]| crate::acme_dns::DnsSettings {
+            provider: crate::acme_dns::DnsProvider::Rfc2136 {
+                server: rfc_addr,
+                zone: "pumasi.test".into(),
+                key_name: "acme-key".into(),
+                key: key.to_vec(),
+            },
+            wait: Duration::ZERO,
+        };
+        // Refused: a token Cloudflare does not take, a TSIG key the server
+        // does not know.
+        for (bad, why) in [
+            (cloudflare("wrong"), "token"),
+            (rfc2136(b"another key"), "NOTAUTH"),
         ] {
             let acme = Acme::new(AcmeConfig {
-                domains: vec![name.to_string()],
+                domains: vec!["*.bad.pumasi.test".to_string()],
+                email: None,
+                directory: format!("https://localhost:{api}/dir"),
+                ca: Some(dir.join("api.pem")),
+                cache: dir.join("cache"),
+                challenge: Challenge::Dns,
+                http_listen: format!("127.0.0.1:{http}").parse().unwrap(),
+                dns: Some(bad),
+            })
+            .unwrap();
+            let e = format!("{:#}", acme.renew().await.unwrap_err());
+            assert!(e.contains(why), "{e}");
+        }
+        for (challenge, domains, name, dns) in [
+            (
+                Challenge::TlsAlpn,
+                vec!["alpn.pumasi.test"],
+                "alpn.pumasi.test",
+                None,
+            ),
+            (
+                Challenge::Http,
+                vec!["http.pumasi.test"],
+                "http.pumasi.test",
+                None,
+            ),
+            // A wildcard and its base name: two records of one name.
+            (
+                Challenge::Dns,
+                vec!["*.cf.pumasi.test", "cf.pumasi.test"],
+                "www.cf.pumasi.test",
+                Some(cloudflare("cf-token")),
+            ),
+            (
+                Challenge::Dns,
+                vec!["*.rfc.pumasi.test"],
+                "db.rfc.pumasi.test",
+                Some(rfc2136(b"0123456789abcdef")),
+            ),
+        ] {
+            let domains: Vec<String> = domains.into_iter().map(String::from).collect();
+            let acme = Acme::new(AcmeConfig {
+                domains: domains.clone(),
                 email: Some("ops@pumasi.test".into()),
                 directory: format!("https://localhost:{api}/dir"),
                 ca: Some(dir.join("api.pem")),
                 cache: dir.join("cache"),
                 challenge,
                 http_listen: format!("127.0.0.1:{http}").parse().unwrap(),
+                dns: dns.clone(),
             })
             .unwrap();
             assert!(acme.not_after().is_none());
@@ -708,7 +864,7 @@ mod tests {
             }));
             let _http = match challenge {
                 Challenge::Http => Some(acme.clone().serve_http().await.unwrap()),
-                Challenge::TlsAlpn => None,
+                Challenge::TlsAlpn | Challenge::Dns => None,
             };
             acme.renew()
                 .await
@@ -721,13 +877,14 @@ mod tests {
             drop(server);
             // A restart serves the kept certificate without ordering.
             let again = Acme::new(AcmeConfig {
-                domains: vec![name.to_string()],
+                domains,
                 email: None,
                 directory: format!("https://localhost:{api}/dir"),
                 ca: Some(dir.join("api.pem")),
                 cache: dir.join("cache"),
                 challenge,
                 http_listen: format!("127.0.0.1:{http}").parse().unwrap(),
+                dns,
             })
             .unwrap();
             assert_eq!(again.not_after(), Some(until));
@@ -735,6 +892,181 @@ mod tests {
         let _ = pebble.kill().await;
         let _ = dns.kill().await;
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Asks pebble-challtestsrv to answer (or stop answering) a TXT query.
+    async fn chall_txt(chall: &str, host: &str, value: Option<&str>) {
+        let (path, body) = match value {
+            Some(v) => (
+                "set-txt",
+                serde_json::json!({"host": format!("{host}."), "value": v}),
+            ),
+            None => ("clear-txt", serde_json::json!({"host": format!("{host}.")})),
+        };
+        let resp = crate::acme_dns::http()
+            .unwrap()
+            .post(format!("{chall}/{path}"))
+            .body(body.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success(), "{path}: {}", resp.status());
+    }
+
+    /// Cloudflare's DNS record API, as far as DNS-01 uses it, for the zone
+    /// `pumasi.test` and the token `cf-token`.
+    async fn cloudflare_stand_in(chall: String) -> (String, crate::AbortOnDrop) {
+        use axum::{
+            Json,
+            extract::Query,
+            routing::{delete, post},
+        };
+        use serde_json::{Value, json};
+        type Records = Arc<Mutex<HashMap<String, String>>>;
+        #[derive(Clone)]
+        struct Cf {
+            chall: String,
+            records: Records,
+        }
+        fn authorized(h: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
+            if h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) == Some("Bearer cf-token")
+            {
+                Ok(())
+            } else {
+                Err((
+                    StatusCode::FORBIDDEN,
+                    Json(
+                        json!({"success": false, "errors": [{"code": 9109, "message": "Invalid access token"}]}),
+                    ),
+                ))
+            }
+        }
+        let app = axum::Router::new()
+            .route(
+                "/zones",
+                get(
+                    |h: HeaderMap, Query(q): Query<HashMap<String, String>>| async move {
+                        authorized(&h)?;
+                        let result = if q.get("name").map(String::as_str) == Some("pumasi.test") {
+                            json!([{"id": "zone-1", "name": "pumasi.test"}])
+                        } else {
+                            json!([])
+                        };
+                        Ok::<_, (StatusCode, Json<Value>)>(Json(
+                            json!({"success": true, "result": result}),
+                        ))
+                    },
+                ),
+            )
+            .route(
+                "/zones/zone-1/dns_records",
+                post(
+                    |State(cf): State<Cf>, h: HeaderMap, body: String| async move {
+                        authorized(&h)?;
+                        let v: Value = serde_json::from_str(&body).unwrap();
+                        assert_eq!(v["type"], "TXT");
+                        let name = v["name"].as_str().unwrap().to_string();
+                        chall_txt(&cf.chall, &name, v["content"].as_str()).await;
+                        let id = format!("rec-{}", rand::random::<u32>());
+                        cf.records.lock().unwrap().insert(id.clone(), name);
+                        Ok::<_, (StatusCode, Json<Value>)>(Json(
+                            json!({"success": true, "result": {"id": id}}),
+                        ))
+                    },
+                ),
+            )
+            .route(
+                "/zones/zone-1/dns_records/{id}",
+                delete(
+                    |State(cf): State<Cf>, h: HeaderMap, UrlPath(id): UrlPath<String>| async move {
+                        authorized(&h)?;
+                        let name = cf.records.lock().unwrap().remove(&id);
+                        if let Some(name) = name {
+                            chall_txt(&cf.chall, &name, None).await;
+                        }
+                        Ok::<_, (StatusCode, Json<Value>)>(Json(
+                            json!({"success": true, "result": {"id": id}}),
+                        ))
+                    },
+                ),
+            )
+            .with_state(Cf {
+                chall,
+                records: Records::default(),
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (url, crate::AbortOnDrop(task))
+    }
+
+    /// A DNS server that takes RFC 2136 updates of TXT records signed with
+    /// the TSIG key `acme-key` (checking the MAC), into
+    /// pebble-challtestsrv.
+    async fn rfc2136_stand_in(chall: String, key: Vec<u8>) -> (SocketAddr, crate::AbortOnDrop) {
+        fn name_at(b: &[u8], mut i: usize) -> (String, usize) {
+            let mut labels = Vec::new();
+            while b[i] != 0 {
+                let n = b[i] as usize;
+                labels.push(String::from_utf8_lossy(&b[i + 1..i + 1 + n]).to_string());
+                i += 1 + n;
+            }
+            (labels.join("."), i + 1)
+        }
+        let be16 = |b: &[u8], i: usize| u16::from_be_bytes([b[i], b[i + 1]]);
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            loop {
+                let Ok((n, from)) = sock.recv_from(&mut buf).await else {
+                    return;
+                };
+                let b = buf[..n].to_vec();
+                // Zone, then one update record, then the TSIG record.
+                let (_zone, i) = name_at(&b, 12);
+                let (name, i) = name_at(&b, i + 4);
+                let class = be16(&b, i + 2);
+                let rdlen = be16(&b, i + 8) as usize;
+                let value = String::from_utf8_lossy(&b[i + 11..i + 10 + rdlen]).to_string();
+                let tsig_at = i + 10 + rdlen;
+                let (key_name, j) = name_at(&b, tsig_at);
+                let (_alg, k) = name_at(&b, j + 10);
+                let time = u64::from_be_bytes([
+                    0,
+                    0,
+                    b[k],
+                    b[k + 1],
+                    b[k + 2],
+                    b[k + 3],
+                    b[k + 4],
+                    b[k + 5],
+                ]);
+                let mac_len = be16(&b, k + 8) as usize;
+                let mac = &b[k + 10..k + 10 + mac_len];
+                let mut unsigned = b[..tsig_at].to_vec();
+                let ar = be16(&unsigned, 10) - 1;
+                unsigned[10..12].copy_from_slice(&ar.to_be_bytes());
+                let want = crate::acme_dns::tsig_mac(&unsigned, &key_name, &key, time).unwrap();
+                let rcode = if want != mac {
+                    9 // NOTAUTH
+                } else {
+                    match class {
+                        1 => chall_txt(&chall, &name, Some(&value)).await,
+                        _ => chall_txt(&chall, &name, None).await,
+                    }
+                    0
+                };
+                let mut answer = b[..12].to_vec();
+                answer[2] |= 0x80;
+                answer[3] = (answer[3] & 0xf0) | rcode;
+                answer[4..12].copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
+                let _ = sock.send_to(&answer, from).await;
+            }
+        });
+        (addr, crate::AbortOnDrop(task))
     }
 
     fn client(roots: rustls::RootCertStore) -> tokio_rustls::TlsConnector {

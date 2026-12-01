@@ -28,15 +28,16 @@ use std::collections::BTreeSet;
 use anyhow::{Result, bail};
 use pumasi_proto::{
     Secret,
+    manage::AccessRole,
     scim::{
-        ScimGroupView, ScimRequest, ScimResponse, ScimTokenView, ScimUserView, ScimView,
-        TOKEN_PREFIX,
+        ScimAccessView, ScimGroupView, ScimRequest, ScimResponse, ScimTokenView, ScimUserView,
+        ScimView, TOKEN_PREFIX,
     },
-    sso::{Identity, Subject},
+    sso::{Identity, PERSONAL_ACCOUNT, Subject, role_for},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::{
     audit::Actor,
@@ -123,7 +124,13 @@ pub(crate) struct ScimState {
     pub tokens: Vec<ScimTokenRecord>,
     pub users: std::collections::BTreeMap<String, ScimUser>,
     pub groups: std::collections::BTreeMap<String, ScimGroup>,
+    /// Personal accounts (1.28): a person's ticket name (`sso:alice@x`)
+    /// to the account a `submitter:@user` rule gave them.
+    pub personal: std::collections::BTreeMap<String, String>,
 }
+
+/// Where the personal accounts are kept.
+const PERSONAL_META: &str = "personal_accounts";
 
 fn token_hash(token: &str) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
@@ -449,6 +456,29 @@ impl ScimUser {
     }
 }
 
+/// A personal account's name before any `-2`: the person's name without
+/// the `sso:`/`ldap:` prefix and the domain, in a-z, 0-9, `-` and `_`.
+fn personal_base(key: &str) -> String {
+    let name = key.split_once(':').map_or(key, |(_, n)| n);
+    let local = name.split('@').next().unwrap_or(name);
+    let mut out = String::new();
+    for c in local.chars().flat_map(char::to_lowercase) {
+        let c = if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' {
+            c
+        } else {
+            '-'
+        };
+        if !(c == '-' && (out.is_empty() || out.ends_with('-'))) {
+            out.push(c);
+        }
+    }
+    let mut out: String = out.trim_end_matches('-').chars().take(26).collect();
+    if out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() { "user".into() } else { out }
+}
+
 fn meta(kind: &str, location: &str, created: u64, updated: u64, version: u64) -> Value {
     json!({
         "resourceType": kind,
@@ -732,7 +762,163 @@ impl State {
             .into_iter()
             .map(|g| (g.id.clone(), g))
             .collect();
+        self.scim.personal = self.store.meta_record(PERSONAL_META)?.unwrap_or_default();
         Ok(())
+    }
+
+    // -----------------------------------------------------------------
+    // Provisioning (1.28): the groups SCIM pushed count at sign-in, and a
+    // `submitter:@user` rule gives each person an account of their own,
+    // made as soon as the provider provisions them.
+    // -----------------------------------------------------------------
+
+    /// The active provisioned person a signing-in identity is.
+    fn scim_user_for(&self, who: &Identity) -> Option<&ScimUser> {
+        self.scim.users.values().find(|u| u.active && u.is(who))
+    }
+
+    /// The names a rule may give the groups `user_id` is in: display name,
+    /// id and external id.
+    fn scim_group_names(&self, user_id: &str) -> Vec<String> {
+        self.scim
+            .groups
+            .values()
+            .filter(|g| g.members.contains(user_id))
+            .flat_map(|g| {
+                [Some(&g.display_name), Some(&g.id), g.external_id.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .cloned()
+            })
+            .collect()
+    }
+
+    /// `who` with the groups SCIM says they are in added: ID tokens often
+    /// leave groups out (Entra ID past 200 groups, or without the claim
+    /// set up), and the provider's assignment then still gives the role.
+    /// Also the name personal accounts are kept under.
+    pub(crate) fn with_scim(&self, who: &Identity) -> (Identity, String) {
+        let mut who = who.clone();
+        let Some(u) = self.scim_user_for(&who) else {
+            let key = who.name.to_lowercase();
+            return (who, key);
+        };
+        let key = format!("sso:{}", u.user_name.trim().to_lowercase());
+        for g in self.scim_group_names(&u.id) {
+            if !who.groups.iter().any(|h| h.eq_ignore_ascii_case(&g)) {
+                who.groups.push(g);
+            }
+        }
+        (who, key)
+    }
+
+    /// `role` with a personal account (`submitter:@user`) made concrete
+    /// for the person kept under `key`.
+    pub(crate) fn resolve_role(&mut self, role: AccessRole, key: &str) -> Result<AccessRole> {
+        match role {
+            AccessRole::Submitter { account } if account == PERSONAL_ACCOUNT => {
+                Ok(AccessRole::Submitter {
+                    account: self.personal_account(key)?,
+                })
+            }
+            other => Ok(other),
+        }
+    }
+
+    /// The account of the person kept under `key`, made on first use: their
+    /// name before any `@`, in the characters accounts allow, with `-2`,
+    /// `-3`... when another person or an existing account has it.
+    fn personal_account(&mut self, key: &str) -> Result<String> {
+        if let Some(a) = self.scim.personal.get(key).cloned() {
+            self.ensure_account(&a)?;
+            return Ok(a);
+        }
+        let base = personal_base(key);
+        let taken = |st: &State, name: &str| {
+            st.accounts.contains_key(name) || st.scim.personal.values().any(|a| a == name)
+        };
+        let mut name = base.clone();
+        let mut n = 2;
+        while taken(self, &name) {
+            name = format!("{base}-{n}");
+            n += 1;
+        }
+        self.ensure_account(&name)?;
+        self.scim.personal.insert(key.to_string(), name.clone());
+        self.store
+            .put_meta_record(PERSONAL_META, &self.scim.personal)?;
+        self.audit(
+            &Actor::system(),
+            "account.personal",
+            &name,
+            format!("for {key}"),
+            true,
+        );
+        info!(account = %name, person = %key, "made a personal account");
+        Ok(name)
+    }
+
+    /// Gives a provisioned person what the rules give them now, before
+    /// their first sign-in: their personal account. Quiet for people no
+    /// rule names; a failure is logged, not answered to the provider.
+    fn scim_provision(&mut self, user_id: &str) {
+        let Some(u) = self.scim.users.get(user_id).filter(|u| u.active).cloned() else {
+            return;
+        };
+        let who = Identity {
+            name: format!("sso:{}", u.user_name.trim().to_lowercase()),
+            verified_email: u
+                .emails
+                .iter()
+                .find(|e| e.primary)
+                .or(u.emails.first())
+                .map(|e| e.value.trim().to_lowercase()),
+            groups: self.scim_group_names(&u.id),
+        };
+        let Some(role) = role_for(&self.sso.config.maps, &who) else {
+            return;
+        };
+        if let Err(e) = self.resolve_role(role, &who.name) {
+            warn!(user = %u.user_name, "could not provision a personal account: {e:#}");
+        }
+    }
+
+    /// What each provisioned person gets now (`pumasi sso scim status`).
+    pub fn scim_access(&self) -> Vec<ScimAccessView> {
+        self.scim
+            .users
+            .values()
+            .map(|u| {
+                let key = format!("sso:{}", u.user_name.trim().to_lowercase());
+                let who = Identity {
+                    name: key.clone(),
+                    verified_email: u
+                        .emails
+                        .iter()
+                        .find(|e| e.primary)
+                        .or(u.emails.first())
+                        .map(|e| e.value.trim().to_lowercase()),
+                    groups: self.scim_group_names(&u.id),
+                };
+                let role = u
+                    .active
+                    .then(|| role_for(&self.sso.config.maps, &who))
+                    .flatten()
+                    .map(|r| match r {
+                        AccessRole::Submitter { account } if account == PERSONAL_ACCOUNT => {
+                            AccessRole::Submitter {
+                                account: self.scim.personal.get(&key).cloned().unwrap_or(account),
+                            }
+                        }
+                        other => other,
+                    });
+                ScimAccessView {
+                    user_name: u.user_name.clone(),
+                    active: u.active,
+                    role,
+                }
+            })
+            .collect()
     }
 
     pub fn scim_token_create(&mut self, label: &str) -> Result<(String, ScimTokenView)> {
@@ -1029,7 +1215,9 @@ impl State {
         self.store
             .put_scim_user(&u)
             .map_err(|e| err(500, None, format!("store: {e:#}")))?;
+        let id = u.id.clone();
         self.scim.users.insert(u.id.clone(), u);
+        self.scim_provision(&id);
         Ok(())
     }
 
@@ -1037,7 +1225,11 @@ impl State {
         self.store
             .put_scim_group(&g)
             .map_err(|e| err(500, None, format!("store: {e:#}")))?;
+        let members: Vec<String> = g.members.iter().cloned().collect();
         self.scim.groups.insert(g.id.clone(), g);
+        for id in members {
+            self.scim_provision(&id);
+        }
         Ok(())
     }
 
@@ -1744,6 +1936,146 @@ mod state_tests {
             verified_email: Some(email.into()),
             groups: groups.iter().map(|g| g.to_string()).collect(),
         }
+    }
+
+    /// 1.28: provisioning gives access. The groups SCIM pushed count at
+    /// sign-in when the ID token has none, and `submitter:@user` makes
+    /// each person's account when the provider provisions them.
+    #[test]
+    fn provisioning_creates_accounts_and_access() {
+        let path = std::env::temp_dir().join(format!("pumasi-scim-{}.redb", rand::random::<u64>()));
+        let key = SecretKey::generate();
+        let mut st = open(&path, &key);
+        st.sso_update(pumasi_proto::sso::SsoUpdate::Map(RoleMap {
+            subject: "group:Research".parse().unwrap(),
+            role: AccessRole::Submitter {
+                account: PERSONAL_ACCOUNT.into(),
+            },
+        }))
+        .unwrap();
+        // An account that already has the name a person would get.
+        st.ensure_account("carol").unwrap();
+        let (token, _) = st.scim_token_create("Entra ID").unwrap();
+        let user = |st: &mut State, name: &str| {
+            let (s, v) = call(
+                st,
+                req(
+                    &token,
+                    "POST",
+                    "/Users",
+                    json!({"userName": name, "active": true,
+                           "emails": [{"value": name, "primary": true}]}),
+                ),
+            );
+            assert_eq!(s, 201, "{v}");
+            v["id"].as_str().unwrap().to_string()
+        };
+        let alice = user(&mut st, "Alice.Kim@example.com");
+        let carol = user(&mut st, "carol@example.com");
+        let dave = user(&mut st, "dave@example.com");
+        // Nobody is in the group yet: no account.
+        assert!(!st.accounts.contains_key("alice-kim"));
+        let (s, v) = call(
+            &mut st,
+            req(
+                &token,
+                "POST",
+                "/Groups",
+                json!({"displayName": "Research",
+                       "members": [{"value": alice}, {"value": carol}]}),
+            ),
+        );
+        assert_eq!(s, 201, "{v}");
+        // Accounts made at once, before anyone signs in; carol's name was
+        // taken.
+        assert!(st.accounts.contains_key("alice-kim"));
+        assert!(st.accounts.contains_key("carol-2"));
+        let access = st.scim_access();
+        let role_of = |name: &str| {
+            access
+                .iter()
+                .find(|a| a.user_name == name)
+                .unwrap()
+                .role
+                .clone()
+        };
+        assert_eq!(
+            role_of("Alice.Kim@example.com"),
+            Some(AccessRole::Submitter {
+                account: "alice-kim".into()
+            })
+        );
+        assert_eq!(role_of("dave@example.com"), None);
+
+        // Alice signs in with an ID token that lists no groups: SCIM's say
+        // she is in Research, and she gets her account.
+        let r = st
+            .sso_session(&who("alice.kim@example.com", &[]), "oidc", "p")
+            .unwrap();
+        assert_eq!(
+            r.role,
+            AccessRole::Submitter {
+                account: "alice-kim".into()
+            }
+        );
+        // Dave is in no group a rule names: refused, as before.
+        assert!(
+            st.sso_session(&who("dave@example.com", &[]), "oidc", "p")
+                .is_err()
+        );
+        // Someone SCIM does not know gets a personal account at sign-in.
+        let r = st
+            .sso_session(&who("erin@other.org", &["Research"]), "oidc", "p")
+            .unwrap();
+        assert_eq!(
+            r.role,
+            AccessRole::Submitter {
+                account: "erin".into()
+            }
+        );
+        // Turned off: no access, and the account stays (it holds CU).
+        let (s, _) = call(
+            &mut st,
+            req(
+                &token,
+                "PATCH",
+                &format!("/Users/{alice}"),
+                json!({"schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+                       "Operations": [{"op": "replace", "path": "active", "value": false}]}),
+            ),
+        );
+        assert_eq!(s, 200);
+        assert!(
+            st.sso_session(&who("alice.kim@example.com", &[]), "oidc", "p")
+                .is_err()
+        );
+        assert!(st.accounts.contains_key("alice-kim"));
+        let _ = dave;
+        // The accounts survive a restart under the same people.
+        drop(st);
+        let mut st = open(&path, &key);
+        let r = st
+            .sso_session(&who("carol@example.com", &[]), "oidc", "p")
+            .unwrap();
+        assert_eq!(
+            r.role,
+            AccessRole::Submitter {
+                account: "carol-2".into()
+            }
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn personal_account_names() {
+        assert_eq!(personal_base("sso:Alice.Kim@example.com"), "alice-kim");
+        assert_eq!(personal_base("ldap:j_doe"), "j_doe");
+        assert_eq!(personal_base("sso:--@x"), "user");
+        assert_eq!(personal_base("sso:김철수@example.com"), "user");
+        assert_eq!(
+            personal_base(&format!("sso:{}@x", "a".repeat(40))).len(),
+            26
+        );
     }
 
     #[test]

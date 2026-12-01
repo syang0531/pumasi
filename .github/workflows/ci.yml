@@ -69,6 +69,14 @@ jobs:
           echo "PEBBLE_CHALLTESTSRV=$RUNNER_TEMP/pebble/pebble-challtestsrv" >> "$GITHUB_ENV"
       - name: Unit and end-to-end tests
         run: cargo test --workspace
+      # 1.28: sign a stand-in release with a throwaway key and check that
+      # install.sh accepts it and refuses a wrong, replayed or expired one,
+      # both through openssl and through an installed pumasi.
+      - name: Signed releases through install.sh
+        if: runner.os == 'Linux'
+        run: |
+          cargo build -p pumasi-cli
+          sh scripts/ci/signed-install.sh target/debug/pumasi
       - name: Build sample module
         run: cargo build --release --target wasm32-wasip1 --manifest-path examples/montecarlo/Cargo.toml
       - name: Run sample module in the local sandbox
@@ -1197,6 +1205,40 @@ jobs:
           if (-not $failed) { throw 'a binary that does not run was installed' }
           $v = & (Join-Path $inst 'pumasi.exe') --version
           if ($v -notmatch 'ci-new') { throw "the installed binary was replaced: $v" }
+      # 1.28: with a release key filled in, install.ps1 has the installed
+      # pumasi.exe (1.28 or newer) check release.json and refuses a
+      # release signed by another key or not signed at all.
+      - name: Install script checks the release signature (PowerShell)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $new = Join-Path $env:RUNNER_TEMP 'b\pumasi-new.exe'
+          $rel = Join-Path $env:RUNNER_TEMP 'rel-signed'
+          New-Item -ItemType Directory -Force $rel | Out-Null
+          Copy-Item $new (Join-Path $rel 'pumasi-windows-x86_64.exe')
+          $h = (Get-FileHash -Algorithm SHA256 (Join-Path $rel 'pumasi-windows-x86_64.exe')).Hash.ToLower()
+          Set-Content (Join-Path $rel 'SHA256SUMS') "$h  pumasi-windows-x86_64.exe"
+          $key = Join-Path $env:RUNNER_TEMP 'release.key'
+          $other = Join-Path $env:RUNNER_TEMP 'other.key'
+          $pub = (& $new release keygen --out $key).Trim()
+          & $new release keygen --out $other | Out-Null
+          $script = Join-Path $env:RUNNER_TEMP 'install-signed.ps1'
+          (Get-Content -Raw scripts/install.ps1).Replace('@PUMASI_RELEASE_PUBKEY@', $pub) | Set-Content $script
+          $inst = Join-Path $env:RUNNER_TEMP 'inst'
+          # Not signed at all: refused.
+          $failed = $false
+          try { & $script -BaseUrl $rel -Dir $inst -Version v0.0.0-ci -NoPath } catch { $failed = $true; "refused: $_" }
+          if (-not $failed) { throw 'an unsigned release was installed' }
+          # Signed by another key: the installed pumasi.exe refuses it.
+          & $new release sign --key $other --tag v0.0.0-ci --out (Join-Path $rel 'release.json') (Join-Path $rel 'SHA256SUMS')
+          $failed = $false
+          try { & $script -BaseUrl $rel -Dir $inst -Version v0.0.0-ci -NoPath } catch { $failed = $true; "refused: $_" }
+          if (-not $failed) { throw 'a release signed by another key was installed' }
+          # Signed by the release key: installed, and the check says so.
+          & $new release sign --key $key --tag v0.0.0-ci --out (Join-Path $rel 'release.json') (Join-Path $rel 'SHA256SUMS')
+          $out = & $script -BaseUrl $rel -Dir $inst -Version v0.0.0-ci -NoPath *>&1 | Out-String
+          $out
+          if ($out -notmatch 'signature ok') { throw 'install.ps1 did not check the signature' }
       - name: Install as a service, restart, roll out the new binary, uninstall
         shell: bash
         run: |

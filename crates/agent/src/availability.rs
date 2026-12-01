@@ -171,9 +171,8 @@ fn fmt_duration(d: Duration) -> String {
 
 /// Minutes since local midnight, now.
 pub fn local_minute() -> u32 {
-    use chrono::Timelike;
-    let now = chrono::Local::now();
-    now.hour() * 60 + now.minute()
+    let now = jiff::ZonedDateTime::now();
+    now.hour() as u32 * 60 + now.minute() as u32
 }
 
 /// Reads the machine's state. [`SystemProbe`] is the real one; tests use

@@ -184,10 +184,12 @@ pub enum SsoCmd {
     /// Give whoever matches RULE a role: `group:NAME` (an ID token group,
     /// or an LDAP group's DN, or its cn if it is under --group-base), `email:ADDRESS`, `domain:DOMAIN`
     /// (verified emails only) or `anyone`. Someone several rules match
-    /// gets the most powerful role.
+    /// gets the most powerful role. `submitter:@user` gives each person an
+    /// account of their own, made on their first sign-in or as soon as
+    /// SCIM provisions them (1.28).
     Map {
         rule: String,
-        /// admin, viewer, or submitter:ACCOUNT.
+        /// admin, viewer, submitter:ACCOUNT or submitter:@user.
         role: String,
         #[command(flatten)]
         admin: AdminArgs,
@@ -460,16 +462,16 @@ fn read_entries(path: &Path) -> Result<Vec<AuditEntry>> {
 /// The UNIX time `before` names: a duration ago, or a UTC date.
 fn cutoff(before: &str, now: u64) -> Result<u64> {
     let b = before.trim();
-    if let Ok(d) = chrono::NaiveDate::parse_from_str(b, "%Y-%m-%d") {
+    if let Ok(d) = jiff::civil::Date::strptime("%Y-%m-%d", b) {
         let t = d
-            .and_hms_opt(0, 0, 0)
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
             .context("bad date")?
-            .and_utc()
-            .timestamp();
+            .timestamp()
+            .as_second();
         return u64::try_from(t).context("a date before 1970");
     }
-    if let Ok(t) = chrono::DateTime::parse_from_rfc3339(b) {
-        return u64::try_from(t.timestamp()).context("a date before 1970");
+    if let Ok(t) = b.parse::<jiff::Timestamp>() {
+        return u64::try_from(t.as_second()).context("a date before 1970");
     }
     let ms = pumasi_proto::job::parse_duration_ms(b)
         .with_context(|| format!("--before {b:?}: a duration (365d) or a date (2026-01-01)"))?;
@@ -735,7 +737,11 @@ fn parse_role(s: &str) -> Result<AccessRole> {
             None => bail!("a role is admin, viewer or submitter:ACCOUNT"),
         },
     };
-    role.validate()?;
+    // A sign-in rule's personal account; anything else must name one.
+    if !matches!(&role, AccessRole::Submitter { account } if account == pumasi_proto::sso::PERSONAL_ACCOUNT)
+    {
+        role.validate()?;
+    }
     Ok(role)
 }
 
@@ -837,11 +843,25 @@ pub async fn scim(home: &Path, cmd: ScimCmd) -> Result<i32> {
                     }
                 )?;
             }
+            // What each one gets (1.28; an older control plane does not say).
+            let access = match call(home, &admin, AdminOp::ScimAccess).await {
+                Ok(AdminResponse::ScimAccess(a)) => a,
+                _ => Vec::new(),
+            };
             writeln!(out, "people ({}):", v.users.len())?;
             for u in &v.users {
+                let role = access
+                    .iter()
+                    .find(|a| a.user_name == u.user_name)
+                    .map(|a| match &a.role {
+                        Some(r) => format!("  role: {r}"),
+                        None if a.active => "  role: none (no rule names them)".into(),
+                        None => String::new(),
+                    })
+                    .unwrap_or_default();
                 writeln!(
                     out,
-                    "  {:<32} {:<8} sessions {}{}",
+                    "  {:<32} {:<8} sessions {}{}{role}",
                     u.user_name,
                     if u.active { "active" } else { "OFF" },
                     u.sessions,

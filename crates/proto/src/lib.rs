@@ -30,6 +30,7 @@ pub mod replica;
 pub mod s3;
 pub mod sched;
 pub mod scim;
+pub mod signing;
 pub mod sso;
 pub mod store;
 pub mod text;

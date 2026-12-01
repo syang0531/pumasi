@@ -3220,9 +3220,10 @@ async fn rollout_upgrades_opted_in_agents_and_refuses_forged_binaries() {
     assert_eq!(std::fs::read(&owner_exe).unwrap(), new);
     assert!(!owner_run.is_finished());
 
-    // A binary for another protocol needs --force.
+    // A binary for an older protocol needs --force (a newer one goes
+    // control plane first: `a_newer_protocol_upgrades_the_control_plane_first`).
     let mut other = release_file(&newer, "11.0.0");
-    other.protocol += 1;
+    other.protocol -= 1;
     let err = client
         .call(AdminOp::Rollout {
             files: vec![other],
@@ -3237,6 +3238,116 @@ async fn rollout_upgrades_opted_in_agents_and_refuses_forged_binaries() {
     owner_endpoint.close().await;
     provider_run.kill().await;
     client.close().await;
+    cluster.shutdown().await.unwrap();
+}
+
+/// 1.28: a release that speaks a newer protocol goes control plane first.
+/// The agents keep their binary while the control plane restarts into it
+/// (here: starts again speaking a stand-in newer protocol), and get it from
+/// the control plane once it speaks that protocol.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newer_protocol_upgrades_the_control_plane_first() {
+    init_tracing();
+    let dir = tempdir("c");
+    let cluster = start_cluster(dir.clone()).await.unwrap();
+    let client = admin(&cluster).await;
+    let exe = tempdir("bin").join("pumasi");
+    let old = b"pumasi binary, old build".to_vec();
+    std::fs::write(&exe, &old).unwrap();
+    let agent_dir = tempdir("a");
+    let node = upgradable("pc", agent_dir.clone(), exe.clone(), None).await;
+    let id = node.id().to_string();
+    let ticket = cluster
+        .create_join_ticket(Duration::from_secs(60), None)
+        .unwrap();
+    let run = spawn_join(node, ticket);
+    wait_online(&cluster, 1).await;
+
+    let next = pumasi_proto::PROTOCOL_VERSION + 1;
+    let version = "99.0.0-test";
+    let new = b"pumasi binary, next protocol".to_vec();
+    upload(&client, &new).await;
+    let mut file = release_file(&new, version);
+    file.protocol = next;
+
+    // Without a binary for the control plane: refused, it has to go first.
+    let mut elsewhere = file.clone();
+    elsewhere.target = if Target::host().os == "freebsd" {
+        Target::new("linux", "x86_64")
+    } else {
+        Target::new("freebsd", "x86_64")
+    };
+    let err = client
+        .call(AdminOp::Rollout {
+            files: vec![elsewhere],
+            force: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("has to go first"), "{err}");
+
+    // With it: the rollout starts, the agent waits, and the control plane
+    // may restart into it at once (the agents' turn comes after).
+    client
+        .call(AdminOp::Rollout {
+            files: vec![file.clone()],
+            force: false,
+        })
+        .await
+        .unwrap();
+    wait_upgrade_state(&client, &id, |n| n.state == UpgradeState::Waiting).await;
+    let mut own = None;
+    for _ in 0..100 {
+        own = cluster.own_upgrade(None);
+        if own.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        own.expect("the control plane has its binary").file.sha256,
+        file.sha256
+    );
+    cluster.may_restart(version).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        !run.handle.is_finished(),
+        "the agent upgraded before the control plane"
+    );
+    assert_eq!(std::fs::read(&exe).unwrap(), old);
+    let n = wait_upgrade_state(&client, &id, |_| true).await;
+    assert_eq!(n.state, UpgradeState::Waiting);
+
+    // The control plane "restarts" speaking the newer protocol: it still
+    // takes the agent's old one, and now offers it the release.
+    client.close().await;
+    run.kill().await;
+    cluster.shutdown().await.unwrap();
+    let mut config = ClusterConfig::new(dir);
+    config.name = "test-cluster".into();
+    config.net = NetMode::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    config.heartbeat = Duration::from_millis(200);
+    config.protocol = next;
+    let cluster = Cluster::start(config).await.unwrap();
+    let again = upgradable("pc", agent_dir, exe.clone(), None).await;
+    let endpoint = again.endpoint().clone();
+    let exit = tokio::time::timeout(
+        Duration::from_secs(30),
+        tokio::spawn(again.serve(cluster.addr(), None)),
+    )
+    .await
+    .expect("the agent did not upgrade after the control plane")
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        exit,
+        AgentExit::Upgraded {
+            version: version.into()
+        }
+    );
+    assert_eq!(std::fs::read(&exe).unwrap(), new);
+    endpoint.close().await;
     cluster.shutdown().await.unwrap();
 }
 
@@ -3988,6 +4099,198 @@ async fn upgrades_to_the_newest_published_release() {
     assert_eq!(std::fs::read(&exe).unwrap(), good);
     run.endpoint.close().await;
     client.close().await;
+}
+
+/// `upgrade latest` with a release key (1.28): a release signed by
+/// another key, one whose signature was made for an older release, one
+/// whose signature expired and one not signed at all are refused; the
+/// rightly signed one rolls out. A local stand-in for GitHub serves them.
+#[tokio::test]
+async fn upgrade_latest_checks_release_signatures() {
+    use axum::{
+        Router,
+        extract::{Path, State},
+        http::{StatusCode, header},
+        response::IntoResponse,
+        routing::get,
+    };
+    use pumasi_proto::signing::{EXPIRES_AFTER, KeyList, ReleaseMeta, Signed};
+    use std::{
+        collections::HashMap,
+        sync::{Arc, Mutex},
+    };
+    init_tracing();
+
+    let release_key = iroh::SecretKey::from_bytes(&[41; 32]);
+    let other_key = iroh::SecretKey::from_bytes(&[42; 32]);
+    let version = newer_version();
+    let tag = format!("v{version}");
+    let good = binary_claiming(&version);
+    let asset = pumasi_proto::release::asset_name(&Target::host());
+    let sums = format!("{}  {asset}\n", hex(&sha256(&good))).into_bytes();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let signed = |key: &iroh::SecretKey, for_tag: &str, issued: u64| {
+        Signed::sign(&ReleaseMeta::new(for_tag, &sums, issued), &[key])
+            .to_json()
+            .into_bytes()
+    };
+    // Other tags with the same files and a different signature each.
+    let other_tag = |n: char| format!("v{}", version.replacen('9', &n.to_string(), 1));
+    let (wrong_key, replayed, unsigned) = (other_tag('8'), other_tag('7'), other_tag('6'));
+
+    #[derive(Clone)]
+    struct Site {
+        files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+        latest: Arc<Mutex<String>>,
+    }
+    let site = Site {
+        files: Default::default(),
+        latest: Arc::new(Mutex::new(tag.clone())),
+    };
+    {
+        let mut f = site.files.lock().unwrap();
+        for t in [&tag, &wrong_key, &replayed, &unsigned] {
+            f.insert(format!("{t}/SHA256SUMS"), sums.clone());
+            f.insert(format!("{t}/{asset}"), good.clone());
+        }
+        f.insert(
+            format!("{wrong_key}/release.json"),
+            signed(&other_key, &wrong_key, now),
+        );
+        // The signature of an older release, served as this one.
+        f.insert(
+            format!("{replayed}/release.json"),
+            signed(&release_key, "v1.0.0", now),
+        );
+        // The newest release, signed long ago and not since.
+        f.insert(
+            format!("{tag}/release.json"),
+            signed(&release_key, &tag, now - EXPIRES_AFTER - 3 * 86_400),
+        );
+    }
+    let app = Router::new()
+        .route(
+            "/releases/latest",
+            get(|State(site): State<Site>| async move {
+                let tag = site.latest.lock().unwrap().clone();
+                (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, format!("/releases/tag/{tag}"))],
+                )
+            }),
+        )
+        .route(
+            "/releases/download/{tag}/{file}",
+            get(
+                |State(site): State<Site>, Path((tag, file)): Path<(String, String)>| async move {
+                    match site.files.lock().unwrap().get(&format!("{tag}/{file}")) {
+                        Some(b) => b.clone().into_response(),
+                        None => StatusCode::NOT_FOUND.into_response(),
+                    }
+                },
+            ),
+        )
+        .with_state(site.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let source = format!("http://{}/releases", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let mut config = ClusterConfig::new(tempdir("signed"));
+    config.net = NetMode::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    config.heartbeat = Duration::from_millis(200);
+    config.node_timeout = Duration::from_secs(2);
+    config.release_source = source;
+    config.release_keys = vec![*release_key.public().as_bytes()];
+    let cluster = Cluster::start(config).await.unwrap();
+    let client = admin(&cluster).await;
+    let exe = tempdir("signed-bin").join("pumasi");
+    std::fs::write(&exe, b"pumasi binary, old build").unwrap();
+    let node = upgradable("owner-pc", tempdir("so"), exe.clone(), None).await;
+    let ticket = cluster
+        .create_join_ticket(Duration::from_secs(60), None)
+        .unwrap();
+    let run = spawn_join(node, ticket);
+    wait_online(&cluster, 1).await;
+
+    let upgrade = |version: Option<String>| {
+        let client = &client;
+        async move {
+            client
+                .call(AdminOp::UpgradeToLatest {
+                    version,
+                    force: false,
+                })
+                .await
+                .unwrap();
+            for _ in 0..300 {
+                match client
+                    .call(AdminOp::LatestRelease { check: false })
+                    .await
+                    .unwrap()
+                {
+                    AdminResponse::LatestRelease(v) => {
+                        if !matches!(v.fetch, FetchState::Running { .. }) {
+                            return v.fetch;
+                        }
+                    }
+                    other => panic!("unexpected {other:?}"),
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            panic!("the download never finished");
+        }
+    };
+    let refused = |fetch: FetchState, want: &str| match fetch {
+        FetchState::Failed { reason, .. } => {
+            assert!(reason.contains(want), "wanted {want:?} in {reason}")
+        }
+        other => panic!("accepted a release it should refuse ({want}): {other:?}"),
+    };
+    refused(upgrade(Some(wrong_key.clone())).await, "this binary trusts");
+    refused(upgrade(Some(replayed.clone())).await, "signed for v1.0.0");
+    refused(upgrade(Some(unsigned.clone())).await, "is not signed");
+    // The newest release with an expired signature: refused as the newest
+    // (a stale mirror) ...
+    refused(upgrade(None).await, "expired");
+    assert!(rollout_view(&client).await.releases.is_empty());
+
+    // ... until the workflow signs it again. A new release key named in a
+    // key list signed by the trusted one counts too.
+    let new_key = iroh::SecretKey::from_bytes(&[43; 32]);
+    {
+        let mut f = site.files.lock().unwrap();
+        f.insert(format!("{tag}/release.json"), signed(&new_key, &tag, now));
+        f.insert(
+            format!("{tag}/keys.json"),
+            Signed::sign(
+                &KeyList::new(&[*new_key.public().as_bytes()], now + 86_400),
+                &[&release_key],
+            )
+            .to_json()
+            .into_bytes(),
+        );
+    }
+    match upgrade(None).await {
+        FetchState::Done { version: v, .. } => assert_eq!(v, tag),
+        other => panic!("the signed release was refused: {other:?}"),
+    }
+    let view = rollout_view(&client).await;
+    assert_eq!(view.releases.len(), 1);
+    assert_eq!(view.releases[0].file().sha256, sha256(&good));
+
+    let exit = tokio::time::timeout(Duration::from_secs(60), run.handle)
+        .await
+        .expect("the agent did not upgrade")
+        .unwrap()
+        .unwrap();
+    assert_eq!(exit, AgentExit::Upgraded { version });
+    run.endpoint.close().await;
+    client.close().await;
+    cluster.shutdown().await.unwrap();
 }
 
 /// A control plane whose nodes are all current, or that has none, still

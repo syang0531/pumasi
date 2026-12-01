@@ -5,7 +5,7 @@ members = ["crates/proto", "crates/guest", "crates/agent", "crates/cluster", "cr
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "1.27.0"
+version = "1.28.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/syang0531/pumasi"
@@ -42,10 +42,10 @@ rand = "0.9"
 rand010 = { package = "rand", version = "0.10" }
 data-encoding = "2"
 sysinfo = "0.37"
-# Local time of day for availability hours.
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-# IANA time zones for schedules (1.9).
-chrono-tz = "0.10"
+# Dates, local time and IANA time zones (schedules, availability hours,
+# HTTP dates); the time zone database is built in, as with chrono-tz
+# before 1.28.
+jiff = { version = "1.0.3", features = ["tzdb-bundle-always"] }
 redb = "4"
 uuid = { version = "1", features = ["v4", "serde"] }
 # microVM executor: image layers, the guest's disks and registry pulls.
@@ -86,4 +86,9 @@ iroh-relay = { version = "1.4", default-features = false, features = ["server", 
 futures = "0.3"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query", "form", "json", "multipart"] }
 # Control plane high availability (phase 13).
-openraft = { version = "=0.9.25", default-features = false, features = ["serde", "storage-v2"] }
+openraft = { version = "0.10.2", default-features = false, features = ["serde", "tokio-rt"] }
+# The 0.9 wire messages (chunked snapshots, AppendEntries replies), so
+# 1.28 replicas talk to 1.27 ones during an upgrade.
+openraft-legacy = { version = "0.10.2", features = ["serde"] }
+# Tests: messages and stored data exactly as 1.27 (openraft 0.9) wrote them.
+openraft09 = { package = "openraft", version = "=0.9.25", default-features = false, features = ["serde", "storage-v2"] }

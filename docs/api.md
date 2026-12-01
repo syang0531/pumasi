@@ -193,6 +193,28 @@ tries Let's Encrypt's staging server first, and `--acme-directory URL`
 (with `--acme-ca FILE` for its CA) uses another ACME server such as
 step-ca.
 
+DNS-01 (1.28) needs no port open to the CA and is the only way to a
+wildcard certificate: the dashboard puts the challenge's TXT record in
+the zone through Cloudflare's API or an RFC 2136 dynamic update, and
+removes it after the order.
+
+```bash
+# Cloudflare: an API token with Zone.DNS:Edit on the zone.
+CLOUDFLARE_API_TOKEN=... pumasi ui --api-only --listen 0.0.0.0:8443 \
+  --acme dash.example.com --acme '*.example.com' --acme-dns cloudflare
+
+# BIND, Knot, PowerDNS, Windows DNS: a TSIG key (HMAC-SHA256) allowed to
+# update the zone, as NAME:BASE64SECRET.
+PUMASI_ACME_TSIG='acme-key:c2VjcmV0...' pumasi ui --api-only --listen 0.0.0.0:8443 \
+  --acme '*.example.com' --acme dash.example.com \
+  --acme-dns rfc2136://ns1.example.com --acme-dns-zone example.com
+```
+
+`--acme-dns` implies `--acme-challenge dns-01`. The dashboard waits
+`--acme-dns-wait` (15 s) after adding the records before the CA looks;
+raise it if the zone's secondaries are slow. Put a name that is not a
+wildcard among the `--acme` names: the printed URL uses the first one.
+
 `--api-only` refuses an address other than loopback over plain HTTP
 (tickets would cross the network readable); `--insecure-http` overrides
 that for a TLS proxy elsewhere on a private network.

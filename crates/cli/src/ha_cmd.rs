@@ -41,6 +41,17 @@ pub enum HaCmd {
         #[command(flatten)]
         admin: AdminArgs,
     },
+    /// Hand leadership to another replica (1.28), for maintenance on the
+    /// leader's machine: an up-to-date voting replica takes over within a
+    /// second, without waiting for an election.
+    StepDown {
+        /// The replica to hand over to (endpoint id or prefix); else the
+        /// most up-to-date one that answers.
+        #[arg(long)]
+        to: Option<String>,
+        #[command(flatten)]
+        admin: AdminArgs,
+    },
 }
 
 pub async fn run(home: &Path, cmd: HaCmd) -> Result<i32> {
@@ -73,6 +84,20 @@ pub async fn run(home: &Path, cmd: HaCmd) -> Result<i32> {
                 "afterwards, hand out new join and admin tickets (`pumasi token`, `pumasi access create`): they list every replica"
             );
             println!("{ticket}");
+            Ok(0)
+        }
+        HaCmd::StepDown { to, admin } => {
+            let client = connect_admin(home, &admin).await?;
+            let resp = client.call(AdminOp::HaStepDown { to }).await?;
+            client.close().await;
+            let AdminResponse::Ha(view) = resp else {
+                bail!("unexpected response")
+            };
+            match view.replicas.iter().find(|r| r.leader) {
+                Some(l) => eprintln!("replica {} leads now", short(&l.id)),
+                None => eprintln!("leadership handed over"),
+            }
+            print_status(&view);
             Ok(0)
         }
         HaCmd::Remove { id, admin } => {

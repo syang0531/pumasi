@@ -175,11 +175,17 @@ async fn metrics(client: &AdminClient, node: Option<String>, since: u64) -> Resu
 }
 
 pub(crate) fn local_time(unix: u64, with_date: bool) -> String {
-    use chrono::TimeZone;
-    match chrono::Local.timestamp_opt(unix as i64, 0).single() {
-        Some(t) if with_date => t.format("%Y-%m-%d %H:%M:%S").to_string(),
-        Some(t) => t.format("%H:%M:%S").to_string(),
-        None => unix.to_string(),
+    match jiff::Timestamp::from_second(unix as i64) {
+        Ok(t) => {
+            let t = t.to_zoned_datetime(jiff::tz::TimeZone::system());
+            t.strftime(if with_date {
+                "%Y-%m-%d %H:%M:%S"
+            } else {
+                "%H:%M:%S"
+            })
+            .to_string()
+        }
+        Err(_) => unix.to_string(),
     }
 }
 

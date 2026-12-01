@@ -634,6 +634,7 @@ pub fn describe(op: &AdminOp) -> Option<(&'static str, String, String)> {
         Unsilence { id } => ("alerts.unsilence", id.clone(), none()),
         HaInvite { ttl_secs } => ("ha.invite", none(), format!("ttl {ttl_secs}s")),
         HaRemove { id } => ("ha.remove", id.clone(), none()),
+        HaStepDown { to } => ("ha.step-down", to.clone().unwrap_or_default(), none()),
         // A backup holds every secret: log the first chunk.
         Backup { offset: 0 } => ("backup", none(), none()),
         Backup { .. } => return None,
@@ -717,6 +718,7 @@ pub fn describe(op: &AdminOp) -> Option<(&'static str, String, String)> {
         | Logs { .. }
         | Alerts
         | HaStatus
+        | Replicas
         | Confidential
         | Audit { .. }
         | AuditVerify
@@ -742,7 +744,8 @@ pub fn describe(op: &AdminOp) -> Option<(&'static str, String, String)> {
         | GpuHealth
         | StoreSettings { .. }
         | AlertsKnown { .. }
-        | ScimView => return None,
+        | ScimView
+        | ScimAccess => return None,
         // Unwrapped before anything looks at it.
         FollowerRead(inner) => return describe(inner),
         // Logged by the prune itself, with what went.

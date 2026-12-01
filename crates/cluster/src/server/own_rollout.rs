@@ -84,15 +84,7 @@ impl Shared {
         let Some(inner) = self.active() else {
             return true;
         };
-        let view = inner.state().rollout_view();
-        !view.nodes.iter().any(|n| {
-            matches!(
-                n.state,
-                pumasi_proto::msg::UpgradeState::Waiting
-                    | pumasi_proto::msg::UpgradeState::Draining
-                    | pumasi_proto::msg::UpgradeState::Upgrading
-            )
-        })
+        inner.state().agents_settled()
     }
 
     /// What this replica answers [`ha::RaftReq::Version`] with.
@@ -388,7 +380,19 @@ impl Cluster {
                 }
             }
             Some(ha) if ha.is_leader() && shared.active().is_some() => {
-                shared.leader_may_restart(version)
+                match shared.leader_may_restart(version) {
+                    Ok(()) if ha.members().len() > 1 => {
+                        // 1.28: hand leadership to an up-to-date follower
+                        // first, so nobody waits for an election. If that
+                        // fails, restarting makes the others elect one, as
+                        // before.
+                        if let Err(e) = shared.step_down(None).await {
+                            warn!("restarting without handing leadership over: {e:#}");
+                        }
+                        Ok(())
+                    }
+                    other => other,
+                }
             }
             Some(ha) => ha.ask_turn(version).await,
         };
@@ -412,6 +416,13 @@ impl Cluster {
                 }
             }
         }
+    }
+
+    /// Hands leadership to another replica (1.28, `pumasi ha step-down`):
+    /// `to` names it (endpoint id or prefix), else the most up-to-date
+    /// voting follower that answers. Returns the new leader's address.
+    pub async fn step_down(&self, to: Option<&str>) -> anyhow::Result<EndpointAddr> {
+        self.shared.step_down(to).await
     }
 
     /// Makes this replica say it runs `version` (tests: every replica in

@@ -67,7 +67,10 @@ fn op_name(op: &AdminOp) -> &'static str {
         SetWebhook(_) | RemoveWebhook { .. } => "change webhooks",
         TestWebhook { .. } => "test webhooks",
         HaStatus => "read the control plane replicas",
-        HaInvite { .. } | HaRemove { .. } => "change the control plane replicas",
+        Replicas => "read the control plane addresses",
+        HaInvite { .. } | HaRemove { .. } | HaStepDown { .. } => {
+            "change the control plane replicas"
+        }
         Backup { .. } => "back up the control plane",
         SetAccountPolicy { .. } => "set job policies",
         Confidential => "read the confidential tier",
@@ -126,7 +129,7 @@ fn op_name(op: &AdminOp) -> &'static str {
         Limit(_) => "share request limits (a dashboard's own ticket)",
         Scim(_) => "provision users",
         ScimTokenCreate { .. } | ScimTokenRevoke { .. } => "manage SCIM tokens",
-        ScimView => "read provisioned users",
+        ScimView | ScimAccess => "read provisioned users",
         FollowerRead(inner) => op_name(inner),
         ControlPlanes => "read the control plane replicas",
         ReleaseChunk { .. } => "download release binaries",
@@ -225,6 +228,7 @@ pub fn admit(st: &State, caller: &Caller, op: AdminOp) -> Result<AdminOp> {
             | PushKey
             | GpuHealth
             | StoreSettings { .. }
+            | Replicas
             | HaStatus => Ok(op),
             other => Err(denied(caller, &other)),
         },
@@ -409,6 +413,7 @@ fn submitter(st: &State, caller: &Caller, account: &str, op: AdminOp) -> Result<
         | Resources
         | Schedules
         | WhoAmI
+        | Replicas
         | Confidential
         | Canary
         | StoreList { .. }

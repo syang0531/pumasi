@@ -16,6 +16,7 @@
 
 mod accounts;
 pub mod acme;
+pub mod acme_dns;
 mod api;
 mod auth;
 mod backend;
@@ -217,6 +218,7 @@ pub async fn start_on(listener: TcpListener, config: UiConfig) -> Result<Ui> {
     let (fail_tx, fail_rx) = tokio::sync::mpsc::unbounded_channel();
     state.limiter.report_to(fail_tx);
     tokio::spawn(shared_limits(Arc::downgrade(&state), fail_rx));
+    tokio::spawn(follow_replicas(Arc::downgrade(&state)));
     let app = router(state).into_make_service_with_connect_info::<ClientAddr>();
     let https = config.tls.is_some();
     let task = match config.tls {
@@ -290,6 +292,20 @@ impl AppState {
 /// Sends failed sign-ins to the control plane and keeps the copy of the
 /// addresses it blocked fresh (every few seconds), for as long as the
 /// dashboard runs.
+/// Keeps the dashboard's connection following the control plane replicas
+/// as they come, go and move (1.28).
+async fn follow_replicas(state: std::sync::Weak<AppState>) {
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+        let Some(state) = state.upgrade() else {
+            return;
+        };
+        if let Err(e) = state.backend.follow_replicas().await {
+            tracing::debug!("could not ask for the control plane replicas: {e:#}");
+        }
+    }
+}
+
 async fn shared_limits(
     state: std::sync::Weak<AppState>,
     mut failures: tokio::sync::mpsc::UnboundedReceiver<std::net::IpAddr>,

@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{Result, ensure};
-use chrono::{Datelike, Local, NaiveDate, TimeZone, Timelike};
+use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
 use pumasi_proto::{
     energy::{EnergyDay, EnergyView, HOT_HOLD_SECS, NodeEnergy, NodeEnergyView},
     monitor::{EventLevel, NodeMetrics},
@@ -83,25 +83,25 @@ pub(crate) struct EnergyState {
 /// Local day number (days since 1970-01-01 in the control plane's time
 /// zone) and hour of a unix time.
 pub fn local_day_hour(unix: u64) -> (i32, u8) {
-    let t = Local
-        .timestamp_opt(unix as i64, 0)
-        .single()
-        .unwrap_or_else(Local::now);
-    let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).expect("valid date");
-    let day = (t.date_naive() - epoch).num_days() as i32;
-    (day, t.hour() as u8)
+    let t = Timestamp::from_second(unix as i64)
+        .map(|ts| ts.to_zoned_datetime(TimeZone::system()))
+        .unwrap_or_else(|_| ZonedDateTime::now());
+    // Seconds of the local wall clock since 1970-01-01 00:00.
+    let local = t.timestamp().as_second() + i64::from(t.offset().seconds());
+    (local.div_euclid(86_400) as i32, t.hour() as u8)
 }
 
 /// `2026-11-18` for a local day number.
 pub fn day_string(day: i32) -> String {
-    let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).expect("valid date");
-    let d = epoch + chrono::Duration::days(day as i64);
-    format!("{:04}-{:02}-{:02}", d.year(), d.month(), d.day())
+    match Timestamp::from_second(i64::from(day) * 86_400) {
+        Ok(t) => t.to_zoned_datetime(TimeZone::UTC).date().to_string(),
+        Err(_) => day.to_string(),
+    }
 }
 
 /// The control plane's UTC offset now, `+09:00`.
 pub fn utc_offset() -> String {
-    Local::now().format("%:z").to_string()
+    ZonedDateTime::now().strftime("%:z").to_string()
 }
 
 impl State {
@@ -371,10 +371,10 @@ mod tests {
 
     #[test]
     fn days_and_hours_are_local() {
-        let now = Local::now();
-        let (day, hour) = local_day_hour(now.timestamp() as u64);
-        assert_eq!(hour as u32, now.hour());
-        assert_eq!(day_string(day), now.format("%Y-%m-%d").to_string());
+        let now = ZonedDateTime::now();
+        let (day, hour) = local_day_hour(now.timestamp().as_second() as u64);
+        assert_eq!(hour as i8, now.hour());
+        assert_eq!(day_string(day), now.strftime("%Y-%m-%d").to_string());
         assert_eq!(day_string(0), "1970-01-01");
         let mut r = DayRecord::default();
         r.add_mwh(23, 5);

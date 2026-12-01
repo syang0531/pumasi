@@ -363,7 +363,7 @@ pub fn release_file(name: &str, bytes: &[u8], force: bool) -> anyhow::Result<Rel
         )
     })?;
     anyhow::ensure!(
-        info.protocol == PROTOCOL_VERSION || force,
+        info.protocol >= PROTOCOL_VERSION || force,
         "{name} speaks protocol {}, this dashboard {PROTOCOL_VERSION}: check \"even if it speaks another protocol\" to roll it out anyway",
         info.protocol
     );

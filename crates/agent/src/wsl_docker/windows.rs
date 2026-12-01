@@ -1129,7 +1129,7 @@ impl Log {
     }
 
     fn line(&mut self, text: &str) {
-        let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+        let stamp = jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S");
         let line = format!("{stamp} {}\n", text.trim_end());
         let _ = self.file.write_all(line.as_bytes());
         self.len += line.len() as u64;

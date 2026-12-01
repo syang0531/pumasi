@@ -1745,8 +1745,13 @@ impl Agent {
                 }
                 Ok(Some(ToAgent::Replicas(list))) => {
                     merge_replicas(candidates, &list);
-                    if let Ok(Some(mut m)) = self.membership() {
-                        m.replicas = candidates.lock().unwrap().clone();
+                    // What it keeps follows the cluster (1.28): replicas
+                    // that left are dropped, moved ones have their new
+                    // address.
+                    if let Ok(Some(mut m)) = self.membership()
+                        && m.replicas != list
+                    {
+                        m.replicas = list;
                         if let Err(e) = self.save_membership(&m) {
                             warn!("could not save the control plane replicas: {e:#}");
                         }

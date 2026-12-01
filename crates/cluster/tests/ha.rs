@@ -1053,15 +1053,27 @@ async fn replicas_upgrade_one_at_a_time() {
     let c = restart(&dir_c, &bind_c).await;
     c.report_version_for_tests(&version);
 
-    // Then the leader, while a job runs: it steps down, one of the others
-    // takes over, and the job finishes there.
-    eventually(60, "the leader's turn", || a.may_restart(&version)).await;
+    // Then the leader, while a job runs: it hands leadership to one of the
+    // others before it restarts (1.28), and the job finishes there.
     let slow = submit(
         &client,
         submission((0..4).map(|_| vec!["slow", "spin"]).collect()),
     )
     .await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
+    eventually(60, "the leader's turn", || a.may_restart(&version)).await;
+    assert!(
+        !a.is_leader(),
+        "the leader did not hand over before restarting"
+    );
+    eventually(10, "a follower took over", || async {
+        if b.is_leader() || c.is_leader() {
+            Ok(())
+        } else {
+            Err("no new leader".to_string())
+        }
+    })
+    .await;
     a.shutdown().await.unwrap();
     let a = restart(&dir_a, &bind_a).await;
     a.report_version_for_tests(&version);
@@ -1157,6 +1169,7 @@ async fn limits_survive_a_new_leader_and_replicas_move() {
     }
     // The leader writes its counts down every 2 s; then it dies.
     tokio::time::sleep(Duration::from_millis(3000)).await;
+    let before_move = a.admin_ticket();
     a.crash().await;
 
     // The new leader carries on counting where the old one stopped.
@@ -1227,10 +1240,31 @@ async fn limits_survive_a_new_leader_and_replicas_move() {
     })
     .await;
 
+    // 1.28: a ticket made before the move follows it. Asked where the
+    // replicas are, the cluster names the new address; with only the moved
+    // replica left, the followed ticket still connects to it.
+    let names_new = |t: &AdminTicket| {
+        t.replicas
+            .iter()
+            .any(|r| r.id == id && r.ip_addrs().any(|s| s.port() == port))
+    };
+    assert!(!names_new(&before_move));
+    let followed = client
+        .follow_replicas(&before_move)
+        .await
+        .unwrap()
+        .expect("the replicas moved");
+    assert!(names_new(&followed), "{followed:?}");
+    assert_eq!(followed.secret, before_move.secret);
+    assert!(client.follow_replicas(&followed).await.unwrap().is_none());
     client.close().await;
-    for cl in [moved, leader] {
-        cl.shutdown().await.unwrap();
-    }
+    leader.crash().await;
+    let again = AdminClient::connect(&followed, NetMode::Local)
+        .await
+        .unwrap();
+    assert_eq!(again.connected_to(), id);
+    again.close().await;
+    moved.shutdown().await.unwrap();
 }
 
 /// 1.19 gate: `?wait=` (JobWait) and `logs -f` (LogsWait) are answered as

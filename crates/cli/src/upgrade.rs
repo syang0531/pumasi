@@ -159,7 +159,9 @@ pub async fn run(home: &std::path::Path, cmd: UpgradeCmd) -> Result<i32> {
                         path.display()
                     );
                 };
-                if info.protocol != PROTOCOL_VERSION && !force {
+                // A newer protocol is the control plane's call (1.28: it
+                // goes first when the rollout has its binary).
+                if info.protocol < PROTOCOL_VERSION && !force {
                     bail!(
                         "{} speaks protocol {}, this CLI {PROTOCOL_VERSION}; pass --force to roll it out anyway",
                         path.display(),

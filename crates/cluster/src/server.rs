@@ -116,6 +116,15 @@ pub struct ClusterConfig {
     /// Where `pumasi upgrade latest` finds published releases (GitHub's
     /// release pages of the pumasi repository by default).
     pub release_source: String,
+    /// The release keys `upgrade latest` checks published releases against
+    /// (1.28): the ones built into this binary. Empty (a build without a
+    /// key): releases are taken unsigned, as before.
+    pub release_keys: Vec<[u8; 32]>,
+    /// The agent protocol this control plane speaks:
+    /// [`PROTOCOL_VERSION`]. Tests stand in a newer one to upgrade across a
+    /// protocol change (1.28).
+    #[doc(hidden)]
+    pub protocol: u32,
     /// Wake a sleeping node (Wake-on-LAN) for work that has waited this
     /// long for a busy node. `None`: only for work no online node can run.
     pub wake_after: Option<Duration>,
@@ -161,6 +170,8 @@ impl ClusterConfig {
             mirror_every: Duration::from_secs(30),
             insecure_test_tee: false,
             release_source: pumasi_proto::release::DEFAULT_RELEASE_SOURCE.into(),
+            release_keys: pumasi_proto::signing::builtin_keys(),
+            protocol: PROTOCOL_VERSION,
             wake_after: Some(Duration::from_secs(600)),
             probe_every: Some(crate::net::DEFAULT_PROBE_EVERY),
             replica_repair_after: crate::replicas::DEFAULT_REPAIR_AFTER,
@@ -199,9 +210,50 @@ pub(crate) struct Shared {
     /// This control plane's own upgrades (1.13).
     own: crate::own::OwnTrial,
     own_rollout: Mutex<own_rollout::OwnRollout>,
+    /// Set while this leader hands leadership over (1.28): the services
+    /// are not started again meanwhile.
+    stepping_down: std::sync::atomic::AtomicBool,
 }
 
 impl Shared {
+    /// Hands leadership to another replica (1.28): `to` names it (endpoint
+    /// id or prefix), else the most up-to-date voting follower that
+    /// answers. Returns the new leader's address. If no replica takes over,
+    /// this one keeps leading and its services start afresh.
+    pub(crate) async fn step_down(&self, to: Option<&str>) -> Result<EndpointAddr> {
+        use std::sync::atomic::Ordering;
+        let ha = self
+            .ha()
+            .context("replication is off: there is no other replica to lead")?;
+        let (id, addr) = ha.transfer_target(to)?;
+        anyhow::ensure!(
+            !self.stepping_down.swap(true, Ordering::AcqRel),
+            "this replica is already handing over leadership"
+        );
+        info!(to = %addr.id.fmt_short(), "handing control plane leadership over");
+        let res = ha.transfer_to(id).await;
+        if res.is_err() && ha.is_leader() {
+            // Writes made during the attempt were turned away: start the
+            // services again rather than keep a term that lost them.
+            let taken = self.active.write().unwrap().take();
+            if let Some(inner) = taken {
+                inner.stop();
+            }
+        }
+        self.stepping_down.store(false, Ordering::Release);
+        match res {
+            Ok(leader) => {
+                let leader = leader.unwrap_or(addr);
+                info!(leader = %leader.id.fmt_short(), "another replica leads the control plane now");
+                Ok(leader)
+            }
+            Err(e) => {
+                warn!("could not hand leadership over: {e:#}");
+                Err(e)
+            }
+        }
+    }
+
     fn addr(&self) -> EndpointAddr {
         self.addr.lock().unwrap().clone()
     }
@@ -363,6 +415,7 @@ async fn start_services(shared: &Arc<Shared>, store: Store) -> Result<Arc<Inner>
         format!("version {}", pumasi_proto::version()),
         true,
     );
+    state.protocol = config.protocol;
     state.set_metrics_retention(config.metrics_retention);
     state.set_keep_metrics(config.keep_metrics);
     state.power.wake_after = config.wake_after;
@@ -621,6 +674,7 @@ impl Cluster {
             latest: Mutex::new(Default::default()),
             own: crate::own::OwnTrial::new(&config.data_dir),
             own_rollout: Default::default(),
+            stepping_down: Default::default(),
         });
 
         let blobs_protocol = {
@@ -898,8 +952,11 @@ impl Cluster {
             }
             if let Some(ha) = self.shared.ha() {
                 // Give the last writes a moment to commit.
-                let _ = tokio::time::timeout(Duration::from_secs(2), ha.raft.ensure_linearizable())
-                    .await;
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    ha.raft.ensure_linearizable(openraft::ReadPolicy::ReadIndex),
+                )
+                .await;
             }
             drop(inner);
         }
@@ -923,6 +980,7 @@ impl Cluster {
 /// with this replica alone, the state machine's writes go through it from
 /// now on, and a snapshot covers everything from before.
 async fn enable_ha(inner: &Arc<Inner>) -> Result<Arc<Ha>> {
+    use openraft::async_runtime::WatchReceiver;
     let shared = &inner.shared;
     if let Some(ha) = shared.ha() {
         return Ok(ha);
@@ -970,6 +1028,7 @@ async fn enable_ha(inner: &Arc<Inner>) -> Result<Arc<Ha>> {
 /// a majority answers it, stops serving otherwise; copies the file store
 /// while following.
 async fn lead(shared: Arc<Shared>, ha: Arc<Ha>) {
+    use openraft::async_runtime::WatchReceiver;
     let mut metrics = ha.raft.metrics();
     let mut last_quorum = Instant::now();
     let mut last_check: Option<Instant> = None;
@@ -990,9 +1049,12 @@ async fn lead(shared: Arc<Shared>, ha: Arc<Ha>) {
             // the others elect a new one: confirm it with a heartbeat
             // round to a majority.
             last_check = Some(Instant::now());
-            let ok = tokio::time::timeout(Duration::from_secs(1), ha.raft.get_read_log_id())
-                .await
-                .is_ok_and(|r| r.is_ok());
+            let ok = tokio::time::timeout(
+                Duration::from_secs(1),
+                ha.raft.get_read_log_id(openraft::ReadPolicy::ReadIndex),
+            )
+            .await
+            .is_ok_and(|r| r.is_ok());
             if ok {
                 last_quorum = Instant::now();
             }
@@ -1022,12 +1084,19 @@ async fn lead(shared: Arc<Shared>, ha: Arc<Ha>) {
             });
         }
         let serve = leader && last_quorum.elapsed() < ha::LEASE;
+        let stepping_down = shared
+            .stepping_down
+            .load(std::sync::atomic::Ordering::Acquire);
         match (serve, active) {
+            (true, None) if stepping_down => {}
             (true, None) => {
                 // Everything committed must be applied before the state
                 // machine loads.
-                match tokio::time::timeout(Duration::from_secs(10), ha.raft.ensure_linearizable())
-                    .await
+                match tokio::time::timeout(
+                    Duration::from_secs(10),
+                    ha.raft.ensure_linearizable(openraft::ReadPolicy::ReadIndex),
+                )
+                .await
                 {
                     Ok(Ok(_)) => {
                         // Replicating before the state loads: loading
@@ -1238,14 +1307,15 @@ async fn agent_session(shared: Arc<Shared>, conn: Connection) -> Result<()> {
         return Ok(());
     }
 
-    let verdict: Result<(Role, String)> = if hello.protocol_version > PROTOCOL_VERSION {
+    let speaks = inner.shared.config.protocol;
+    let verdict: Result<(Role, String)> = if hello.protocol_version > speaks {
         Err(anyhow::anyhow!(
-            "protocol version {} not supported (cluster speaks {PROTOCOL_VERSION}); upgrade the control plane first",
+            "protocol version {} not supported (cluster speaks {speaks}); upgrade the control plane first",
             hello.protocol_version
         ))
     } else if hello.protocol_version < MIN_AGENT_PROTOCOL {
         Err(anyhow::anyhow!(
-            "protocol version {} not supported (cluster speaks {MIN_AGENT_PROTOCOL} to {PROTOCOL_VERSION}); upgrade the agent",
+            "protocol version {} not supported (cluster speaks {MIN_AGENT_PROTOCOL} to {speaks}); upgrade the agent",
             hello.protocol_version
         ))
     } else {
@@ -3073,6 +3143,9 @@ async fn upgrade_to_latest(
         };
     };
     let tag_seen = Mutex::new(tag.clone());
+    // The newest release must have a fresh signature (1.28); a release
+    // named by hand may be an older one.
+    let fresh_wanted = tag.is_none();
     let result: Result<(String, String)> = async {
         let tag = match tag {
             Some(t) => t,
@@ -3117,9 +3190,19 @@ async fn upgrade_to_latest(
             ));
         }
         let progress = |step: String| set_step(&tag, step);
-        let (fetched, missing) =
-            crate::latest::fetch_release(&source, &tag, &targets, &shared.releases, &progress)
-                .await?;
+        let trust = crate::latest::Trust {
+            keys: &shared.config.release_keys,
+            fresh: fresh_wanted,
+        };
+        let (fetched, missing) = crate::latest::fetch_release(
+            &source,
+            &tag,
+            &targets,
+            &shared.releases,
+            &trust,
+            &progress,
+        )
+        .await?;
         let missing = missing
             .iter()
             .map(|t| t.to_string())
@@ -3459,6 +3542,18 @@ async fn handle_store_admin(
                 Ok(AdminResponse::Ha(Box::new(ha.view())))
             }
             .await
+        }
+        AdminOp::HaStepDown { to } => {
+            async {
+                let ha = inner.ha().context("this control plane has no replicas")?;
+                inner.shared.step_down(to.as_deref()).await?;
+                Ok(AdminResponse::Ha(Box::new(ha.view())))
+            }
+            .await
+        }
+        AdminOp::Replicas => {
+            let (cluster, replicas) = inner.ticket_addrs();
+            Ok(AdminResponse::Replicas { cluster, replicas })
         }
         AdminOp::Backup { offset } => {
             async {
@@ -3964,6 +4059,7 @@ fn handle_admin(inner: &Inner, caller: &Caller, op: AdminOp) -> AdminResponse {
             Ok(AdminResponse::ScimView(Box::new(st.scim_view())))
         }
         AdminOp::ScimView => Ok(AdminResponse::ScimView(Box::new(inner.state().scim_view()))),
+        AdminOp::ScimAccess => Ok(AdminResponse::ScimAccess(inner.state().scim_access())),
         AdminOp::SsoGet => Ok(AdminResponse::Sso(Box::new(inner.state().sso_view()))),
         AdminOp::SsoSet(u) => Ok(AdminResponse::Sso(Box::new(inner.state().sso_update(*u)?))),
         other => anyhow::bail!(
@@ -4135,7 +4231,35 @@ impl AdminClient {
         })
     }
 
-    /// The cluster's id (its key), whichever replica answers.
+    /// Asks the control plane where its replicas are now (1.28) and tries
+    /// them first from then on. Returns `ticket` naming them when that
+    /// differs from what it names, for whoever keeps the ticket to store in
+    /// its place: a ticket follows the cluster as replicas come, go and
+    /// move.
+    pub async fn follow_replicas(&self, ticket: &AdminTicket) -> Result<Option<AdminTicket>> {
+        let AdminResponse::Replicas { cluster, replicas } = self.call(AdminOp::Replicas).await?
+        else {
+            anyhow::bail!("unexpected answer to Replicas");
+        };
+        {
+            let mut known = self.candidates.lock().unwrap();
+            let mut next = pumasi_proto::ticket::candidates(&cluster, &replicas);
+            // The ones it no longer names last, in case this answer is old.
+            for old in known.iter() {
+                if !next.iter().any(|n| n.id == old.id) {
+                    next.push(old.clone());
+                }
+            }
+            *known = next;
+        }
+        let fresh = AdminTicket {
+            cluster,
+            secret: ticket.secret,
+            replicas,
+        };
+        Ok((fresh.cluster != ticket.cluster || fresh.replicas != ticket.replicas).then_some(fresh))
+    }
+
     /// The replica the main connection is to now.
     pub fn connected_to(&self) -> iroh::EndpointId {
         self.conn().remote_id()

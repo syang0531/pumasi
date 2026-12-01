@@ -588,7 +588,7 @@ impl ScheduleMore {
 
 /// Checks an IANA time zone name.
 pub fn validate_tz(tz: &str) -> Result<()> {
-    tz.parse::<chrono_tz::Tz>()
+    jiff::tz::TimeZone::get(tz)
         .map_err(|_| anyhow::anyhow!("unknown time zone {tz:?} (an IANA name like Asia/Seoul)"))?;
     Ok(())
 }

@@ -100,7 +100,7 @@ async fn tls_connect(
 
 /// The message: headers and the body in base64.
 fn message(target: &MailTarget, subject: &str, body: &str) -> String {
-    let date = chrono::Utc::now().format("%a, %d %b %Y %H:%M:%S +0000");
+    let date = jiff::Timestamp::now().strftime("%a, %d %b %Y %H:%M:%S +0000");
     let id = data_encoding::HEXLOWER.encode(&rand::random::<[u8; 12]>());
     let domain = target.from.rsplit('@').next().unwrap_or("pumasi");
     let mut m = String::new();

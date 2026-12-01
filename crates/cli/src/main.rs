@@ -10,6 +10,7 @@ mod logfile;
 mod manage;
 mod monitor;
 mod own_upgrade;
+mod release_cmd;
 mod security;
 mod service;
 mod store_cmd;
@@ -536,9 +537,14 @@ enum Cmd {
     /// Nodes, jobs (submit, live output, downloads), storage, CU, invites,
     /// prices and events, plus a JSON API under /api/v1.
     Ui(ui::UiArgs),
-    /// Control plane replicas (high availability): status, invite, remove.
+    /// Control plane replicas (high availability): status, invite, remove,
+    /// step down.
     #[command(subcommand)]
     Ha(ha_cmd::HaCmd),
+    /// Release signing (1.28): make the release key, sign a release, check
+    /// a downloaded one.
+    #[command(subcommand)]
+    Release(release_cmd::ReleaseCmd),
     /// Copy the control plane's state (jobs, ledger, accounts, receipts,
     /// datasets, settings) and the cluster key into FILE, for `pumasi
     /// cluster restore`.
@@ -1800,6 +1806,7 @@ async fn run(cli: Cli) -> Result<i32> {
         }
         Cmd::Cluster(ClusterCmd::Restore { file }) => ha_cmd::restore(&home, &file),
         Cmd::Ha(cmd) => ha_cmd::run(&home, cmd).await,
+        Cmd::Release(cmd) => release_cmd::run(cmd),
         Cmd::Backup { file, admin } => ha_cmd::backup(&home, &admin, &file).await,
         Cmd::Top {
             interval,
@@ -3387,9 +3394,59 @@ fn service_cmd(home: &Path, cmd: service::ServiceCmd) -> Result<i32> {
 async fn connect_admin(home: &Path, args: &AdminArgs) -> Result<AdminClient> {
     let (ticket, source) = load_ticket_with_source(home, args)?;
     let net = net_for_all(&ticket.candidates(), None);
-    AdminClient::connect(&ticket, net)
+    let client = AdminClient::connect(&ticket, net)
         .await
-        .map_err(|e| e.context(ticket_hint(home, &ticket, &source)))
+        .map_err(|e| e.context(ticket_hint(home, &ticket, &source)))?;
+    // The local control plane keeps its own ticket file up to date.
+    if let TicketSource::File(path) = &source
+        && *path != home.join("cluster").join(ADMIN_TICKET_FILE)
+    {
+        follow_ticket_file(&client, &ticket, path).await;
+    }
+    Ok(client)
+}
+
+/// How often the CLI asks the control plane where its replicas are (1.28).
+const FOLLOW_EVERY: Duration = Duration::from_secs(600);
+
+/// Keeps a saved ticket following the cluster (1.28): every
+/// [`FOLLOW_EVERY`] at most, asks where the replicas are now and rewrites
+/// the file with them, so it still connects after replicas come, go or
+/// move. Quiet when that fails: an older control plane does not answer it.
+async fn follow_ticket_file(client: &AdminClient, ticket: &AdminTicket, path: &Path) {
+    let checked_lately = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| t.elapsed().is_ok_and(|e| e < FOLLOW_EVERY));
+    if checked_lately {
+        return;
+    }
+    let next =
+        match tokio::time::timeout(Duration::from_secs(3), client.follow_replicas(ticket)).await {
+            Ok(Ok(next)) => next,
+            Ok(Err(e)) => {
+                tracing::debug!("could not ask for the control plane replicas: {e:#}");
+                return;
+            }
+            Err(_) => return,
+        };
+    if let Err(e) = rewrite_ticket(path, next.as_ref().unwrap_or(ticket)) {
+        tracing::debug!("could not update {}: {e:#}", path.display());
+    } else if next.is_some() {
+        eprintln!(
+            "note: the control plane replicas changed; updated {}",
+            path.display()
+        );
+    }
+}
+
+/// Replaces a ticket file in one step (a write then a rename), so another
+/// command never reads half of it. Rewritten even when unchanged: its time
+/// says when it was last checked.
+fn rewrite_ticket(path: &Path, ticket: &AdminTicket) -> Result<()> {
+    let tmp = path.with_extension("ticket-new");
+    pumasi_proto::net::write_private(&tmp, ticket.to_string().as_bytes())?;
+    std::fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display()))?;
+    Ok(())
 }
 
 /// Where the ticket in use came from.

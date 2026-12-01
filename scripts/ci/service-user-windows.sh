@@ -28,7 +28,8 @@ AHOME="$WORK/agent-home"
 NODE=ci-user-node
 nat() { cygpath -w "$1"; }
 admin() { "$AGENT_BIN" --home "$(nat "$CHOME")" "$@"; }
-svc() { "$AGENT_BIN" --home "$(nat "$AHOME")" service "$@"; }
+# A command that hangs fails the step in minutes, not at the job timeout.
+svc() { timeout 300 "$AGENT_BIN" --home "$(nat "$AHOME")" service "$@"; }
 
 cleanup() {
   set +e

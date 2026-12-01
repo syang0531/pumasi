@@ -1209,6 +1209,7 @@ jobs:
       - name: A Windows agent without administrator (service install --user)
         if: runner.os == 'Windows'
         shell: bash
+        timeout-minutes: 20
         run: scripts/ci/service-user-windows.sh "$RUNNER_TEMP/b/pumasi-new$EXT" "$RUNNER_TEMP/svc-user"
       - name: Control plane as a service upgrades itself, and rolls back a binary that dies at start
         shell: bash

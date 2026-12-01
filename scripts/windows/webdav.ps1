@@ -3,13 +3,14 @@
 # reaching a WebDAV folder; files are written, renamed, read back and
 # seen as dataset versions.
 #
-#   scripts/windows/webdav.ps1 -Bin target\release\pumasi.exe
+#   scripts/windows/webdav.ps1 -Bin target\release\pumasi.exe [-Require]
 #
 # WebClient refuses Basic sign-in over plain http unless BasicAuthLevel is
 # 2 (what `pumasi store mount` tells Windows users to set). On Windows
 # Server the redirector is a feature (WebDAV-Redirector); where it cannot
-# start without a reboot the script says so and stops without failing.
-param([Parameter(Mandatory = $true)][string]$Bin)
+# start without a reboot the script says so and stops without failing,
+# unless -Require (CI's Windows 11 runner has WebClient built in).
+param([Parameter(Mandatory = $true)][string]$Bin, [switch]$Require)
 $ErrorActionPreference = 'Stop'
 $Bin = (Resolve-Path $Bin).Path
 
@@ -19,6 +20,7 @@ if (-not $svc -and (Get-Command Install-WindowsFeature -ErrorAction SilentlyCont
   $svc = Get-Service WebClient -ErrorAction SilentlyContinue
 }
 if (-not $svc) {
+  if ($Require) { throw 'the WebClient service is not available' }
   Write-Host '::warning::the WebClient service is not available on this runner (it needs a reboot after installing WebDAV-Redirector); skipped'
   exit 0
 }
@@ -30,6 +32,7 @@ try { Restart-Service WebClient -Force } catch { Start-Service WebClient }
 try {
   (Get-Service WebClient).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
 } catch {
+  if ($Require) { throw "the WebClient service did not start: $_" }
   Write-Host "::warning::the WebClient service did not start ($_); skipped"
   exit 0
 }

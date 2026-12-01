@@ -573,22 +573,22 @@ jobs:
       - run: scripts/webdav.sh --bin target/release/pumasi
 
   # The same folder through the Windows WebClient redirector (`net use`,
-  # what Explorer does), scripts/windows/webdav.ps1.
+  # what Explorer does), scripts/windows/webdav.ps1. On the Windows 11
+  # runner, whose WebClient service is built in (Windows Server's needs a
+  # reboot after installing the WebDAV-Redirector feature).
   webdav-windows:
-    runs-on: windows-latest
+    needs: build-windows-arm
+    runs-on: windows-11-arm
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: actions/download-artifact@v4
         with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: webdav-windows
-      - run: cargo build --release -p pumasi-cli
+          name: pumasi-windows-aarch64
+          path: bin
       - shell: pwsh
-        run: ./scripts/windows/webdav.ps1 -Bin target/release/pumasi.exe
+        run: ./scripts/windows/webdav.ps1 -Bin bin/pumasi.exe -Require
 
   # macOS: the binary's minimum OS, and the Virtualization.framework
   # helper (signing, loading the framework at run time). Hosted Mac

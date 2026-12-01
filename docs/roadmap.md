@@ -1193,9 +1193,9 @@ store mount --create-key` makes a key). The WebClient service needs
 `buf_size 64` (its default buffer is smaller than the kernel's folder
 reads); `store mount` prints both. CI runs all five litmus suites,
 davfs2, rclone, S3-key sign-in, sharing and retention on Linux
-(`scripts/webdav.sh`), and `net use` through WebClient on the Windows
-runner (`scripts/windows/webdav.ps1`, skipped with a warning where the
-runner lacks the redirector). The owner of a dataset is the account of
+(`scripts/webdav.sh`), and `net use` through WebClient on the Windows 11
+(Arm) runner (`scripts/windows/webdav.ps1`; Windows Server's redirector
+needs a reboot after it is installed). The owner of a dataset is the account of
 its latest version (as billing already counted it); a write share's
 versions are recorded as the owner's. Shares and pins go with a
 dataset's last version, retention and the cache cap stay. The cluster's

@@ -4841,7 +4841,8 @@ suites against it, mounts it with davfs2 (whose 16 KiB buffer is too
 small for newer kernels' 32 KiB reads: `buf_size 64`), copies with
 rclone, and checks sharing and retention end to end;
 `scripts/windows/webdav.ps1` maps it with `net use` through the WebClient
-service (with `BasicAuthLevel` 2 for Basic over plain http).
+service (with `BasicAuthLevel` 2 for Basic over plain http) on the
+Windows 11 Arm runner, whose WebClient is built in.
 `pumasi store mount` prints those steps for the OS it runs on, with an
 S3 key (`--create-key`) for Windows, whose credential dialog limits
 password length.

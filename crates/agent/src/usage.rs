@@ -540,14 +540,20 @@ mod tests {
 
     #[test]
     fn the_thread_clock_moves() {
+        // Spin until 20 ms of this thread's CPU time have passed: on a
+        // busy machine that takes longer than 20 ms of wall time, so the
+        // limit is generous; a clock that does not move never gets there.
         let a = thread_cpu_ms().unwrap();
         let mut x = 0u64;
         let t = std::time::Instant::now();
-        while t.elapsed() < Duration::from_millis(60) {
-            x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let mut b = a;
+        while b < a + 20 && t.elapsed() < Duration::from_secs(10) {
+            for _ in 0..100_000 {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+            }
+            b = thread_cpu_ms().unwrap();
         }
         std::hint::black_box(x);
-        let b = thread_cpu_ms().unwrap();
-        assert!(b >= a + 20, "{a} -> {b}");
+        assert!(b >= a + 20, "{a} -> {b} in {:?}", t.elapsed());
     }
 }

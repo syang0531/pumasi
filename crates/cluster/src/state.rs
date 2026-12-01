@@ -317,6 +317,9 @@ pub(crate) struct NodeRuntime {
     pub unavailable: Vec<(Executor, String)>,
     /// Its Docker GPU tasks can draw.
     pub gpu_graphics: bool,
+    /// Whether its Docker tasks can have allow lists and caps, or why not
+    /// (1.27 agents say; `None`: it never did).
+    pub docker_net: Option<Result<(), String>>,
     /// Runs told to stop so they can move (1.9), and when the control
     /// plane stops waiting for their checkpoint. They stay in `running`
     /// (holding their slot and GPUs) until they have stopped.
@@ -406,6 +409,9 @@ pub(crate) enum Refusal<'a> {
     OldAgent,
     ImageArch,
     VmNetwork,
+    /// Its Docker tasks cannot have allow lists, and why when it said
+    /// (1.27).
+    DockerNet(Option<&'a str>),
     Taint(&'a Taint),
     Selector(&'a Selector),
     GpuGraphics,
@@ -454,6 +460,10 @@ impl std::fmt::Display for Refusal<'_> {
             Refusal::OldAgent => f.write_str("its agent is too old for this job (upgrade it)"),
             Refusal::ImageArch => f.write_str("the private image is not ready for its architecture"),
             Refusal::VmNetwork => f.write_str("its microVMs cannot have a network"),
+            Refusal::DockerNet(Some(why)) => write!(f, "its Docker takes no allow lists: {why}"),
+            Refusal::DockerNet(None) => {
+                f.write_str("its Docker takes no allow lists (an agent before 1.27)")
+            }
             Refusal::Taint(t) => write!(f, "taint {t} not tolerated"),
             Refusal::Selector(s) => write!(f, "does not match the selector {s}"),
             Refusal::GpuGraphics => f.write_str(
@@ -1112,6 +1122,7 @@ impl State {
                 gpu: GpuRuntime::default(),
                 unavailable: Vec::new(),
                 gpu_graphics: false,
+                docker_net: None,
                 stopping: HashMap::new(),
             },
         );
@@ -2295,6 +2306,17 @@ impl State {
                 refused.get_or_insert(R::OldAgent);
                 continue;
             }
+            // In Docker, only where the agent said its gateway works there
+            // (1.27).
+            if e == Executor::Docker && need.vm_net_rules && !matches!(n.docker_net, Some(Ok(()))) {
+                refused.get_or_insert(R::DockerNet(
+                    n.docker_net
+                        .as_ref()
+                        .and_then(|r| r.as_ref().err())
+                        .map(String::as_str),
+                ));
+                continue;
+            }
             // Periodic checkpoints need an agent that asks for them (1.21).
             if self.checkpoint_every(need.item.job).is_some()
                 && self.agent_minor(id) < pumasi_proto::RUN_MINOR
@@ -2754,8 +2776,9 @@ impl State {
             gpu_capabilities: job.meta.origin.gpu_capabilities.clone(),
             confidential: None,
             checkpoint,
-            net: (run_as == Executor::Microvm && !job.meta.net.is_empty())
-                .then(|| job.meta.net.clone()),
+            net: (matches!(run_as, Executor::Microvm | Executor::Docker)
+                && !job.meta.net.is_empty())
+            .then(|| job.meta.net.clone()),
             account: job.meta.account.clone(),
             checkpoint_every_ms,
         };

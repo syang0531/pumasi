@@ -75,6 +75,8 @@ pub const GUEST6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x5055, 0x4d41, 0, 0, 0, 0, 0
 pub const PREFIX6: u8 = 64;
 /// The guest card's MAC address (QEMU's default range).
 pub const GUEST_MAC: &str = "52:54:00:12:34:56";
+/// [`GUEST_MAC`] as bytes (a Docker task's TAP device, 1.27).
+pub const GUEST_MAC_BYTES: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
 const GATEWAY_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x02];
 
 /// Ethernet frame payload size (the guest's MTU).

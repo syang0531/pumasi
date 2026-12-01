@@ -78,6 +78,10 @@ pub struct AgentConfig {
     pub docker: Option<String>,
     /// Run image jobs in microVMs. `None` means no microvm jobs here.
     pub microvm: Option<MicrovmConfig>,
+    /// Where the microVM guest init is looked for when microVMs are off
+    /// (release builds carry it): Docker tasks with an allow list relay
+    /// their frames with it (1.27). `None`: next to the binary.
+    pub vm_dir: Option<PathBuf>,
     /// Let the cluster replace this agent's binary. `None`: never.
     pub upgrade: Option<UpgradeConfig>,
     /// Benchmark this machine (at start when the saved profile is stale,
@@ -135,7 +139,25 @@ impl DockerNow {
         self.exec.is_some() == other.exec.is_some()
             && self.reason == other.reason
             && self.gpu_graphics == other.gpu_graphics
+            && self.net() == other.net()
     }
+
+    /// Whether Docker tasks can have allow lists now, or why not (1.27).
+    fn net(&self) -> Result<(), String> {
+        match &self.exec {
+            Some(d) => d.net_status(),
+            None => Err(self
+                .reason
+                .clone()
+                .unwrap_or_else(|| "Docker is not usable".into())),
+        }
+    }
+}
+
+/// The microVM guest init, which relays Docker tasks' frames (1.27).
+fn guest_of(dir: Option<&std::path::Path>) -> Option<crate::microvm::GuestSource> {
+    let dir = dir.map(PathBuf::from).unwrap_or_default();
+    crate::microvm::Assets::find(&dir).guest
 }
 
 /// The first line of why Docker is not usable, for the cluster's status.
@@ -352,10 +374,20 @@ impl Agent {
             .unwrap_or_else(crate::gpu::docker_check::wsl_libs_auto);
         // Docker that is not usable yet (Docker Desktop starts after
         // sign-in) is checked again in the background.
+        let guest_dir = config
+            .microvm
+            .as_ref()
+            .map(|m| m.dir.clone())
+            .or_else(|| config.vm_dir.clone());
         let mut docker_now = match &config.docker {
             Some(bin) => match DockerExecutor::detect(bin, &docker_label).await {
                 Ok(d) => DockerNow {
-                    exec: Some(d.with_cpu_cap(cpu_cap).with_wsl_libs(wsl_libs)),
+                    exec: Some(
+                        d.with_cpu_cap(cpu_cap)
+                            .with_wsl_libs(wsl_libs)
+                            .with_network(guest_of(guest_dir.as_deref()))
+                            .await,
+                    ),
                     ..Default::default()
                 },
                 Err(e) => {
@@ -613,6 +645,7 @@ impl Agent {
                 data_dir: config.data_dir.clone(),
                 key: key.clone(),
                 network: microvm.as_ref().is_some_and(|m| m.network_capable()),
+                guest_dir,
             };
             tokio::spawn(ctx.run(docker_tx, devices_tx));
         }
@@ -1233,10 +1266,18 @@ impl Agent {
         }
         let mut docker = self.docker.clone();
         let microvm_on = self.microvm.is_some();
-        let _ = out_tx.send(FromAgent::Executors(Box::new(report_of(
-            &docker.borrow_and_update(),
-            microvm_on,
-        ))));
+        // Docker networks with allow lists (1.27), for a control plane
+        // that knows.
+        let docker_net = (self.config.docker.is_some()
+            && cp_minor >= pumasi_proto::DOCKER_NET_MINOR)
+            .then_some(());
+        {
+            let now = docker.borrow_and_update();
+            let _ = out_tx.send(FromAgent::Executors(Box::new(report_of(&now, microvm_on))));
+            if docker_net.is_some() {
+                let _ = out_tx.send(FromAgent::DockerNet(now.net()));
+            }
+        }
         // The TEEs confidential tasks can run in here (none without
         // microVMs).
         let tee = self
@@ -1273,10 +1314,17 @@ impl Agent {
                             if r.is_err() {
                                 break;
                             }
-                            FromAgent::Executors(Box::new(report_of(
-                                &docker.borrow_and_update(),
-                                microvm_on,
-                            )))
+                            let now = docker.borrow_and_update().clone();
+                            if out_tx
+                                .send(FromAgent::Executors(Box::new(report_of(&now, microvm_on))))
+                                .is_err()
+                            {
+                                break;
+                            }
+                            match docker_net {
+                                Some(()) => FromAgent::DockerNet(now.net()),
+                                None => continue,
+                            }
                         }
                         r = devices.changed() => {
                             if r.is_err() {
@@ -2522,6 +2570,8 @@ struct DockerWatch {
     data_dir: PathBuf,
     key: SecretKey,
     network: bool,
+    /// Where the guest init is, for Docker networks (1.27).
+    guest_dir: Option<PathBuf>,
 }
 
 impl DockerWatch {
@@ -2551,7 +2601,12 @@ impl DockerWatch {
                         if self.gpus {
                             self.mark_gpus(d.bin(), &devices).await;
                         }
-                        next.exec = Some(d.with_cpu_cap(self.cpu_cap).with_wsl_libs(self.wsl_libs));
+                        next.exec = Some(
+                            d.with_cpu_cap(self.cpu_cap)
+                                .with_wsl_libs(self.wsl_libs)
+                                .with_network(guest_of(self.guest_dir.as_deref()))
+                                .await,
+                        );
                         next.reason = None;
                     }
                     Err(e) => next.reason = Some(docker_reason(&e)),

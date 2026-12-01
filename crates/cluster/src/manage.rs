@@ -612,6 +612,14 @@ impl State {
         if self.nodes.get(id).is_some_and(|n| n.gpu_graphics) {
             put("gpu.graphics", "true".into());
         }
+        // Its Docker tasks can have allow lists and caps (1.27).
+        if self
+            .nodes
+            .get(id)
+            .is_some_and(|n| matches!(n.docker_net, Some(Ok(()))))
+        {
+            put("docker.net", "true".into());
+        }
         if let Some(w) = self
             .webgpu
             .get(id)

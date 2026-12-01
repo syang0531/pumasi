@@ -68,7 +68,7 @@ machines.
 | 40 | 1.24 | MicroVMs and old Intel Macs: warm guests with networks, snapshots, memory given back, fans | done |
 | 41 | 1.25 | GPUs: built-in GPU honeypots, what each task uses, GPU health | done |
 | 42 | 1.26 | File store: datasets as folders on your machine, retention, sharing between accounts | done |
-| 43 | 1.27 | Windows and Docker networks: allow lists for Docker, an agent without administrator, service logs | planned |
+| 43 | 1.27 | Windows and Docker networks: allow lists for Docker, an agent without administrator, service logs | done |
 | 44 | 1.28 | Operations and supply chain: leadership transfer, signed releases, upgrades across protocols | planned |
 | 45 | 1.29 | Providers: honeypots without a pattern, deposits, the confidential tier's leftovers | planned |
 | 18 | | Hub (Madang): provider discovery, latency probes, trust scores, cross-group CU ledger | on hold |
@@ -1232,6 +1232,32 @@ the WSL distro on a Windows runner (an allowed host answers, others and
 private addresses fail, egress on the receipt), installs a user agent on
 the Windows runner, and rotates a log at its cap. By hand: on the RTX
 3080 PC, a Docker job reaches only its allow list.
+
+Done in 1.27.0 ([release notes](releases/v1.27.0.md),
+[details](architecture.md#phase-43-windows-and-docker-networks-a-user-agent-service-logs-127)).
+What differs from the plan: the container does not get a TAP device made
+on the host; it joins the network of a helper container that makes the
+device itself and carries its frames to the agent's gateway over `docker
+run -i`'s standard input and output. Everything goes through the Docker
+CLI, so the agent never touches the host's network: on Linux it need not
+be root (any rootful Docker engine works, with the agent run as root or
+in the `docker` group), and on Windows the same path reaches the WSL
+distro, which only its hidden account may enter. The helper's image is
+the microVM guest init in a relay mode, imported once from the agent's
+own binary (no registry). The agent probes the daemon at start and the
+control plane places these runs only on nodes where it worked (label
+`docker.net=true`); an `image` job with a list is no longer narrowed to
+microVMs. Docker jobs with `network = true` and no list keep Docker's
+bridge, unbilled, as before. The user agent starts from the user's `Run`
+key, not a scheduled task: a sign-in trigger needs administrator. It is
+a small supervisor that runs the agent in a child and starts it again
+after an upgrade or a crash, and a console window may flash at sign-in.
+systemd services keep the journal, which caps itself; the files of macOS
+and Windows services and of the user agent rotate at 10 MiB (three old
+ones kept). The Event Log entries are written with `eventcreate`. HCS
+still waits for `boot-times.ps1` numbers from real PCs and signing for
+SignPath's approval; neither has arrived, so both are left out, as in
+1.17.
 
 ## 44. Operations and supply chain: leadership transfer, signed releases, upgrades across protocols (1.28)
 

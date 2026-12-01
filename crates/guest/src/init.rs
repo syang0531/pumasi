@@ -33,7 +33,7 @@ use pumasi_guest::{
     },
 };
 
-type R<T> = Result<T, String>;
+pub(crate) type R<T> = Result<T, String>;
 
 trait Ctx<T> {
     fn ctx(self, what: &str) -> R<T>;
@@ -1803,7 +1803,7 @@ fn sockaddr_in(ip: [u8; 4]) -> libc::sockaddr {
 
 /// Configures `eth0` and the default route, the way `ip addr add` and
 /// `ip route add default` would.
-fn network_up(net: &pumasi_guest::GuestNet) -> R<()> {
+pub(crate) fn network_up(net: &pumasi_guest::GuestNet) -> R<()> {
     unsafe {
         let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
         if fd < 0 {
@@ -1899,7 +1899,7 @@ unsafe fn offloads_off(fd: libc::c_int) {
 
 /// Gives `eth0` its IPv6 address and a default route through the
 /// gateway, the way `ip -6 addr add` and `ip -6 route add default` would.
-fn network6_up(net: &pumasi_guest::GuestNet6) -> R<()> {
+pub(crate) fn network6_up(net: &pumasi_guest::GuestNet6) -> R<()> {
     unsafe {
         let fd = libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, 0);
         if fd < 0 {
@@ -1957,7 +1957,7 @@ fn network6_up(net: &pumasi_guest::GuestNet6) -> R<()> {
     }
 }
 
-fn loopback_up() {
+pub(crate) fn loopback_up() {
     unsafe {
         let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
         if fd < 0 {

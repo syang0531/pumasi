@@ -206,6 +206,22 @@ pub enum ServiceCmd {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Show a service's log: the last lines, and with -f what it writes
+    /// from then on (1.27). systemd services: their journal; the others:
+    /// the log file in the home's `logs/`, which rotates at 10 MiB
+    /// (`PUMASI_LOG_MAX_MB`), keeping three old ones.
+    Logs {
+        #[arg(value_enum, default_value_t = Role::Agent)]
+        role: Role,
+        /// Keep printing what the service writes.
+        #[arg(short, long)]
+        follow: bool,
+        /// How many of the last lines to show.
+        #[arg(short = 'n', long, default_value_t = 100)]
+        lines: usize,
+        #[command(flatten)]
+        scope: ScopeArgs,
+    },
     /// What an installed service runs: the role's command with the
     /// options in its options file (or, for services installed before
     /// 1.4 on Windows, the ones after `--`).
@@ -213,6 +229,14 @@ pub enum ServiceCmd {
     Run {
         #[arg(long, value_enum, default_value_t = Role::Agent)]
         role: Role,
+        /// Windows: the agent of `service install --user`, started at
+        /// sign-in; it runs the agent in a child process and starts it
+        /// again after an upgrade or a crash (1.27).
+        #[arg(long, hide = true)]
+        user_session: bool,
+        /// Windows: that child.
+        #[arg(long, hide = true, conflicts_with = "user_session")]
+        user_child: bool,
         #[arg(last = true)]
         args: Vec<String>,
     },
@@ -312,10 +336,11 @@ pub fn install_rapl(group: &str, add_user: Option<&str>, dry_run: bool) -> Resul
 pub struct ScopeArgs {
     /// A service of the current user (systemd --user, a LaunchAgent that
     /// starts at login) instead of a system service. The default is a
-    /// system service when run as root, else a user service. Windows
-    /// services are always system services.
+    /// system service when run as root, else a user service. On Windows
+    /// the default is a Windows service (administrator); `--user` runs the
+    /// agent at sign-in as this user, without administrator (1.27).
     #[arg(long, conflicts_with = "system")]
-    user: bool,
+    pub(crate) user: bool,
     /// A system service (needs root): starts at boot without a login.
     #[arg(long)]
     system: bool,
@@ -460,7 +485,44 @@ pub fn absolute(p: &Path) -> Result<PathBuf> {
 
 /// Whether a system service (rather than a user one) would be installed.
 pub fn is_system(scope: ScopeArgs) -> bool {
-    cfg!(windows) || scope.resolve() == Scope::System
+    if cfg!(windows) {
+        !scope.user
+    } else {
+        scope.resolve() == Scope::System
+    }
+}
+
+/// `pumasi service logs`: the last `lines` of the service's log, and with
+/// `follow` what it writes from then on.
+pub fn logs(role: Role, scope: ScopeArgs, follow: bool, lines: usize, home: &Path) -> Result<i32> {
+    #[cfg(target_os = "linux")]
+    if let Some(code) = imp::journal(role, scope, follow, lines)? {
+        return Ok(code);
+    }
+    // The home the installed service runs with, which may not be this
+    // command's (a system service of another account's home).
+    let home = installed(role, scope)
+        .ok()
+        .flatten()
+        .and_then(|i| i.definition(role).ok())
+        .map(|d| d.home)
+        .unwrap_or_else(|| home.to_path_buf());
+    let path = role.log_file(&home);
+    if !path.exists() && !crate::logfile::rotated(&path, 1).exists() {
+        bail!(
+            "no log at {} (is the {} service installed here?)",
+            path.display(),
+            role.as_str()
+        );
+    }
+    eprintln!("==> {}", path.display());
+    for line in crate::logfile::tail(&path, lines) {
+        println!("{line}");
+    }
+    if follow {
+        crate::logfile::follow(&path, &mut std::io::stdout().lock())?;
+    }
+    Ok(0)
 }
 
 pub fn install(spec: &Spec, scope: ScopeArgs, dry_run: bool) -> Result<i32> {
@@ -1123,6 +1185,33 @@ mod imp {
         Ok(0)
     }
 
+    /// `service logs` from the journal, when the unit is installed.
+    pub fn journal(
+        role: Role,
+        scope: ScopeArgs,
+        follow: bool,
+        lines: usize,
+    ) -> Result<Option<i32>> {
+        let scope = installed_scope(role, scope)?;
+        if !unit_path(role, scope)?.exists() {
+            return Ok(None);
+        }
+        let unit = format!("{}.service", role.name());
+        let lines = lines.to_string();
+        let mut args = vec!["--no-pager", "-u", &unit, "-n", &lines];
+        if scope == Scope::User {
+            args.insert(0, "--user");
+        }
+        if follow {
+            args.push("-f");
+        }
+        let status = std::process::Command::new("journalctl")
+            .args(&args)
+            .status()
+            .context("run journalctl")?;
+        Ok(Some(status.code().unwrap_or(1)))
+    }
+
     pub fn uninstall(role: Role, scope: ScopeArgs) -> Result<i32> {
         let scope = installed_scope(role, scope)?;
         let path = unit_path(role, scope)?;
@@ -1565,12 +1654,32 @@ mod imp {
 
     use super::*;
 
+    /// Whether `scope` means the user agent (1.27): `--user`, or neither
+    /// flag when only the user agent is installed.
+    fn is_user(role: Role, scope: ScopeArgs) -> bool {
+        if scope.user {
+            return true;
+        }
+        if scope.system || role != Role::Agent || super::user_session::registered(role).is_none() {
+            return false;
+        }
+        !manager(ServiceManagerAccess::CONNECT)
+            .ok()
+            .is_some_and(|m| {
+                m.open_service(role.name(), ServiceAccess::QUERY_STATUS)
+                    .is_ok()
+            })
+    }
+
     fn manager(access: ServiceManagerAccess) -> Result<ServiceManager> {
         ServiceManager::local_computer(None::<&str>, access)
             .context("cannot open the service manager (run from an administrator PowerShell)")
     }
 
-    pub fn installed(role: Role, _scope: ScopeArgs) -> Result<bool> {
+    pub fn installed(role: Role, scope: ScopeArgs) -> Result<bool> {
+        if is_user(role, scope) {
+            return Ok(super::user_session::registered(role).is_some());
+        }
         let mgr = manager(ServiceManagerAccess::CONNECT)?;
         Ok(mgr
             .open_service(role.name(), ServiceAccess::QUERY_STATUS)
@@ -1578,6 +1687,9 @@ mod imp {
     }
 
     pub fn definition(role: Role, scope: ScopeArgs) -> Result<Option<Installed>> {
+        if is_user(role, scope) {
+            return Ok(super::user_session::definition(role));
+        }
         let mgr = manager(ServiceManagerAccess::CONNECT)?;
         let Ok(service) = mgr.open_service(role.name(), ServiceAccess::QUERY_CONFIG) else {
             return Ok(None);
@@ -1597,7 +1709,10 @@ mod imp {
         }))
     }
 
-    pub fn can_control(role: Role, _scope: ScopeArgs) -> Result<()> {
+    pub fn can_control(role: Role, scope: ScopeArgs) -> Result<()> {
+        if is_user(role, scope) {
+            return Ok(());
+        }
         let mgr = manager(ServiceManagerAccess::CONNECT)?;
         mgr.open_service(
             role.name(),
@@ -1610,7 +1725,10 @@ mod imp {
         Ok(())
     }
 
-    pub fn restart(role: Role, _scope: ScopeArgs) -> Result<()> {
+    pub fn restart(role: Role, scope: ScopeArgs) -> Result<()> {
+        if is_user(role, scope) {
+            return super::user_session::restart(role);
+        }
         let mgr = manager(ServiceManagerAccess::CONNECT)?;
         let service = mgr
             .open_service(
@@ -1623,7 +1741,10 @@ mod imp {
         Ok(())
     }
 
-    pub fn install(spec: &Spec, _scope: ScopeArgs, dry_run: bool) -> Result<i32> {
+    pub fn install(spec: &Spec, scope: ScopeArgs, dry_run: bool) -> Result<i32> {
+        if scope.user {
+            return super::user_session::install(spec, dry_run);
+        }
         let name = spec.role.name();
         let args: Vec<OsString> = spec.args().into_iter().map(OsString::from).collect();
         if dry_run {
@@ -1757,7 +1878,10 @@ mod imp {
         }
     }
 
-    pub fn uninstall(role: Role, _scope: ScopeArgs) -> Result<i32> {
+    pub fn uninstall(role: Role, scope: ScopeArgs) -> Result<i32> {
+        if is_user(role, scope) {
+            return super::user_session::uninstall(role);
+        }
         let name = role.name();
         let mgr = manager(ServiceManagerAccess::CONNECT)?;
         let Ok(service) = mgr.open_service(
@@ -1778,7 +1902,10 @@ mod imp {
         Ok(0)
     }
 
-    pub fn status(role: Role, _scope: ScopeArgs, _named: bool) -> Result<i32> {
+    pub fn status(role: Role, scope: ScopeArgs, _named: bool) -> Result<i32> {
+        if is_user(role, scope) {
+            return super::user_session::status(role);
+        }
         let name = role.name();
         let mgr = manager(ServiceManagerAccess::CONNECT)?;
         let Ok(service) = mgr.open_service(name, ServiceAccess::QUERY_STATUS) else {
@@ -1797,6 +1924,438 @@ mod imp {
         } else {
             3
         })
+    }
+}
+
+/// The agent of `pumasi service install --user` on Windows (1.27): it
+/// runs as the signed-in user, without administrator, for WASM, WebGPU and
+/// microVMs where the Windows Hypervisor Platform is already on.
+///
+/// Creating a Windows service, or a scheduled task with a sign-in trigger,
+/// needs administrator. The current user's `Run` key does not: Windows
+/// starts what it names when that user signs in. It names `pumasi --home
+/// HOME service run --role agent --user-session`, a small process that
+/// gives up its console (a window may flash at sign-in), runs the agent in
+/// a child (`--user-child`) without a window, and starts it again when it
+/// exits to upgrade or roll back (as the service manager's failure actions
+/// do for the Windows service) or after a crash (three times an hour,
+/// then every ten minutes). The child logs to the same rotating file as
+/// the service. `service uninstall`, `restart` and `set` stop it by
+/// leaving a file the child watches for, and end it after the usual
+/// grace period if it does not stop.
+#[cfg(windows)]
+pub mod user_session {
+    use std::{
+        os::windows::process::CommandExt,
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+
+    use super::*;
+
+    const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    /// Crashes within an hour restarted right away; then every ten minutes.
+    const QUICK_RESTARTS: usize = 3;
+
+    /// The `Run` value's name.
+    pub fn value_name(role: Role) -> String {
+        format!("Pumasi {}", role.as_str())
+    }
+
+    /// Where the running session writes its process ID.
+    pub fn pid_file(home: &Path) -> PathBuf {
+        home.join("agent").join("user-session.pid")
+    }
+
+    /// The file that asks the session to stop.
+    pub fn stop_file(home: &Path) -> PathBuf {
+        home.join("agent").join("user-session.stop")
+    }
+
+    fn quote(s: &str) -> String {
+        if !s.is_empty() && !s.contains([' ', '\t', '"']) {
+            return s.to_string();
+        }
+        // Backslashes before a quote are doubled (Windows' argument rules);
+        // paths hold no quotes.
+        let mut q = String::from("\"");
+        q.push_str(s);
+        if s.ends_with('\\') {
+            q.push('\\');
+        }
+        q.push('"');
+        q
+    }
+
+    fn session_args(home: &Path, role: Role, flag: &str) -> Vec<String> {
+        vec![
+            "--home".into(),
+            home.to_string_lossy().into_owned(),
+            "service".into(),
+            "run".into(),
+            "--role".into(),
+            role.as_str().into(),
+            flag.into(),
+        ]
+    }
+
+    /// The command line the `Run` value holds.
+    pub fn command_line(exe: &Path, home: &Path, role: Role) -> String {
+        let mut parts = vec![quote(&exe.to_string_lossy())];
+        parts.extend(
+            session_args(home, role, "--user-session")
+                .iter()
+                .map(|a| quote(a)),
+        );
+        parts.join(" ")
+    }
+
+    fn reg(args: &[&str], data: Option<&str>) -> Result<std::process::Output> {
+        let mut cmd = Command::new("reg");
+        cmd.args(args);
+        if let Some(d) = data {
+            // `reg` reads `\"` as a quote inside its argument.
+            cmd.raw_arg(format!("/d \"{}\"", d.replace('"', "\\\"")));
+        }
+        cmd.creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .context("run reg.exe")
+    }
+
+    /// The command line in the current user's `Run` key, if any.
+    pub fn registered(role: Role) -> Option<String> {
+        let name = value_name(role);
+        let out = reg(&["query", RUN_KEY, "/v", &name], None).ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.lines().find_map(|l| {
+            let l = l.trim_start();
+            let rest = l.strip_prefix(&name)?.trim_start();
+            let data = rest.strip_prefix("REG_SZ")?;
+            Some(data.trim().to_string())
+        })
+    }
+
+    pub fn definition(role: Role) -> Option<Installed> {
+        let line = registered(role)?;
+        let mut argv = split_command_line(&line);
+        if argv.is_empty() {
+            return None;
+        }
+        let exe = PathBuf::from(argv.remove(0));
+        // What the definition reader expects: no session flag.
+        argv.retain(|a| a != "--user-session");
+        Some(Installed {
+            exe,
+            argv,
+            user: None,
+            scope: ScopeArgs {
+                user: true,
+                system: false,
+            },
+        })
+    }
+
+    fn home_of(role: Role) -> Option<PathBuf> {
+        definition(role)?.definition(role).ok().map(|d| d.home)
+    }
+
+    fn alive(pid: u32) -> bool {
+        Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains(&format!("\"{pid}\"")))
+    }
+
+    /// The running session's process ID.
+    pub fn running(home: &Path) -> Option<u32> {
+        let pid: u32 = std::fs::read_to_string(pid_file(home))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()?;
+        alive(pid).then_some(pid)
+    }
+
+    fn start(exe: &Path, home: &Path, role: Role) -> Result<()> {
+        let args = session_args(home, role, "--user-session");
+        let spawn = |flags: u32| {
+            Command::new(exe)
+                .args(&args)
+                .creation_flags(flags)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+        };
+        let base = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW;
+        // Out of this shell's job, where it may be killed with the shell.
+        spawn(base | CREATE_BREAKAWAY_FROM_JOB)
+            .or_else(|_| spawn(base))
+            .with_context(|| format!("start {}", exe.display()))?;
+        for _ in 0..40 {
+            if running(home).is_some() {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        bail!(
+            "the agent did not start; see {}",
+            Role::Agent.log_file(home).display()
+        )
+    }
+
+    /// Asks the session to stop and waits for it; ends it after the grace
+    /// period. True when one was running.
+    pub fn stop(home: &Path) -> bool {
+        let Some(pid) = running(home) else {
+            return false;
+        };
+        let stop = stop_file(home);
+        let _ = std::fs::write(&stop, b"stop\n");
+        let deadline = Instant::now() + super::windows::STOP_TIMEOUT + Duration::from_secs(15);
+        while alive(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        if alive(pid) {
+            let _ = Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+        }
+        let _ = std::fs::remove_file(&stop);
+        let _ = std::fs::remove_file(pid_file(home));
+        true
+    }
+
+    fn only_agent(role: Role) -> Result<()> {
+        ensure!(
+            role == Role::Agent,
+            "on Windows only the agent runs as a user (--user); the {} runs as a Windows service",
+            role.as_str()
+        );
+        Ok(())
+    }
+
+    pub fn install(spec: &Spec, dry_run: bool) -> Result<i32> {
+        only_agent(spec.role)?;
+        let line = command_line(&spec.exe, &spec.home, spec.role);
+        let name = value_name(spec.role);
+        if dry_run {
+            println!("{RUN_KEY}");
+            println!("  {name} = {line}");
+            println!("  start: when this user signs in (no administrator needed)");
+            return Ok(0);
+        }
+        if stop(&spec.home) {
+            println!("stopped the agent that was running");
+        }
+        let out = reg(
+            &["add", RUN_KEY, "/v", &name, "/t", "REG_SZ", "/f"],
+            Some(&line),
+        )?;
+        if !out.status.success() {
+            bail!(
+                "could not write {RUN_KEY}\\{name}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        start(&spec.exe, &spec.home, spec.role)?;
+        println!(
+            "installed the agent for {}: it starts when they sign in, and runs now",
+            std::env::var("USERNAME").unwrap_or_else(|_| "this user".into())
+        );
+        println!(
+            "note: it runs only while this user is signed in; a Windows service (an administrator's `pumasi service install`) runs from boot"
+        );
+        println!("logs: {}", spec.log_file().display());
+        Ok(0)
+    }
+
+    pub fn uninstall(role: Role) -> Result<i32> {
+        only_agent(role)?;
+        let Some(home) = home_of(role) else {
+            println!("not installed");
+            return Ok(0);
+        };
+        if stop(&home) {
+            println!("stopped the agent");
+        }
+        let out = reg(&["delete", RUN_KEY, "/v", &value_name(role), "/f"], None)?;
+        if !out.status.success() {
+            bail!(
+                "could not remove the {} value: {}",
+                value_name(role),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        println!("removed the agent that started at sign-in");
+        Ok(0)
+    }
+
+    pub fn restart(role: Role) -> Result<()> {
+        only_agent(role)?;
+        let installed = definition(role).context("the user agent is not installed")?;
+        let home = installed.definition(role)?.home;
+        stop(&home);
+        start(&installed.exe, &home, role)
+    }
+
+    pub fn status(role: Role) -> Result<i32> {
+        let Some(installed) = definition(role) else {
+            println!("not installed");
+            return Ok(3);
+        };
+        let home = installed.definition(role).map(|d| d.home).ok();
+        let pid = home.as_deref().and_then(running);
+        println!(
+            "agent:    started at sign-in ({RUN_KEY}\\{})",
+            value_name(role)
+        );
+        println!(
+            "state:    {}",
+            if pid.is_some() { "Running" } else { "Stopped" }
+        );
+        println!(
+            "pid:      {}",
+            pid.map(|p| p.to_string()).unwrap_or("-".into())
+        );
+        Ok(if pid.is_some() { 0 } else { 3 })
+    }
+
+    /// Appends a line to the log the child writes (the session itself has
+    /// no logger).
+    fn note(home: &Path, role: Role, line: &str) {
+        use std::io::Write;
+        if let Ok(mut f) = crate::logfile::RotatingFile::open(&role.log_file(home)) {
+            let _ = writeln!(f, "user session: {line}");
+        }
+    }
+
+    /// `service run --user-session`: runs the agent in a child until asked
+    /// to stop.
+    pub fn supervise(role: Role, home: &Path, args: &[String]) -> i32 {
+        // SAFETY: no arguments; detaches from the console Windows opened
+        // for the sign-in start, which then closes.
+        unsafe {
+            windows_sys::Win32::System::Console::FreeConsole();
+        }
+        if let Some(pid) = running(home)
+            && pid != std::process::id()
+        {
+            // Signed in twice, or started by hand while it runs.
+            return 0;
+        }
+        // The path it was started from: an upgrade puts the new binary
+        // there, which the next child runs.
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("pumasi.exe"));
+        let _ = std::fs::create_dir_all(home.join("agent"));
+        let _ = std::fs::write(pid_file(home), std::process::id().to_string());
+        let stop = stop_file(home);
+        let _ = std::fs::remove_file(&stop);
+        note(home, role, "started");
+        crate::eventlog::record(role, crate::eventlog::Event::Started, "as a user agent");
+        let mut crashes: Vec<Instant> = Vec::new();
+        loop {
+            let mut child_args = session_args(home, role, "--user-child");
+            if !args.is_empty() {
+                child_args.push("--".into());
+                child_args.extend(args.iter().cloned());
+            }
+            let code = match Command::new(&exe)
+                .args(&child_args)
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .and_then(|mut c| c.wait())
+            {
+                Ok(s) => s.code().unwrap_or(1),
+                Err(e) => {
+                    note(home, role, &format!("could not start the agent: {e}"));
+                    1
+                }
+            };
+            if stop.exists() {
+                break;
+            }
+            match code {
+                RESTART_EXIT_CODE => continue,
+                0 => break,
+                _ => {
+                    crashes.retain(|t| t.elapsed() < Duration::from_secs(3600));
+                    crashes.push(Instant::now());
+                    let wait = if crashes.len() > QUICK_RESTARTS {
+                        Duration::from_secs(600)
+                    } else {
+                        Duration::from_secs(2)
+                    };
+                    note(
+                        home,
+                        role,
+                        &format!(
+                            "the agent exited with {code}; starting it again in {} s",
+                            wait.as_secs()
+                        ),
+                    );
+                    crate::eventlog::record(
+                        role,
+                        crate::eventlog::Event::Failed,
+                        &format!("exited with {code}"),
+                    );
+                    let until = Instant::now() + wait;
+                    while Instant::now() < until && !stop.exists() {
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                    if stop.exists() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&stop);
+        let _ = std::fs::remove_file(pid_file(home));
+        note(home, role, "stopped");
+        crate::eventlog::record(role, crate::eventlog::Event::Stopped, "");
+        0
+    }
+
+    /// `service run --user-child`: the agent, until the stop file appears.
+    pub fn run_child(role: Role, home: PathBuf, args: Vec<String>) -> i32 {
+        let rt = match tokio::runtime::Runtime::new() {
+            Ok(rt) => rt,
+            Err(e) => {
+                tracing::error!("start the async runtime: {e}");
+                return 1;
+            }
+        };
+        let stop = stop_file(&home);
+        let shutdown = async move {
+            loop {
+                if stop.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        };
+        let code = rt.block_on(Box::pin(crate::run_service(role, home, args, shutdown)));
+        let code = match code {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!("{} failed: {e:#}", role.as_str());
+                1
+            }
+        };
+        rt.shutdown_timeout(Duration::from_secs(5));
+        code
     }
 }
 
@@ -1954,6 +2513,7 @@ pub mod windows {
         let status = service_control_handler::register(role.name(), handler)?;
         *reporter.0.lock().unwrap() = Some(status);
         reporter.report(ServiceState::Running, 0);
+        crate::eventlog::record(role, crate::eventlog::Event::Started, "");
         let rt = tokio::runtime::Runtime::new()?;
         let stop_hangs = std::env::var_os(STOP_HANGS_ENV).is_some();
         let code = rt.block_on(Box::pin(crate::run_service(role, home, args, async move {
@@ -1966,9 +2526,13 @@ pub mod windows {
             Ok(c) => c,
             Err(e) => {
                 tracing::error!("{} failed: {e:#}", role.as_str());
+                crate::eventlog::record(role, crate::eventlog::Event::Failed, &format!("{e:#}"));
                 1
             }
         };
+        if code == 0 {
+            crate::eventlog::record(role, crate::eventlog::Event::Stopped, "");
+        }
         rt.shutdown_timeout(Duration::from_secs(5));
         reporter.report(ServiceState::Stopped, code);
         Ok(code)

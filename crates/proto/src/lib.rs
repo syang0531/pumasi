@@ -88,7 +88,7 @@ pub const CONFIDENTIAL_PROTOCOL: u32 = 14;
 /// does not know them), and each side sends a newer message only to a
 /// peer whose minor has it. The protocol version itself stays, so a
 /// cluster upgrades in any order and without `--force`.
-pub const PROTOCOL_MINOR: u32 = 15;
+pub const PROTOCOL_MINOR: u32 = 16;
 /// The first minor with sleep and wake (1.5): the agent says when its
 /// machine is about to sleep ([`msg::FromAgent::Sleeping`]) and how it
 /// sleeps and wakes ([`msg::FromAgent::Power`]), and sends magic packets
@@ -166,6 +166,11 @@ pub const GPU_HEALTH_MINOR: u32 = 14;
 /// share of its cache as the control plane says
 /// ([`msg::ToAgent::CacheDatasets`]).
 pub const DATASET_CACHE_MINOR: u32 = 15;
+/// The first minor with the 1.27 Docker networks: the agent says whether
+/// its Docker tasks can have an allow list and a cap
+/// ([`msg::FromAgent::DockerNet`]) and runs them through its gateway. Older
+/// agents get no Docker tasks with an allow list or a cap.
+pub const DOCKER_NET_MINOR: u32 = 16;
 /// The protocol version as a literal, so it can be baked into
 /// [`BUILD_INFO`] with `concat!`.
 macro_rules! protocol_version {

@@ -39,3 +39,5 @@ libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8"
+# FreeConsole for the user agent started at sign-in (1.27).
+windows-sys = { version = "0.61", features = ["Win32_System_Console"] }

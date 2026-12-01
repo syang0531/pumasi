@@ -1596,6 +1596,9 @@ async fn agent_session(shared: Arc<Shared>, conn: Connection) -> Result<()> {
                     st.on_heartbeat(&node_id, generation);
                     st.on_executors(&node_id, generation, *r);
                 }
+                Ok(Some(FromAgent::DockerNet(r))) => {
+                    inner.state().on_docker_net(&node_id, generation, r);
+                }
                 Ok(Some(FromAgent::Image { task, image, digest })) => {
                     let mut st = inner.state();
                     st.on_heartbeat(&node_id, generation);

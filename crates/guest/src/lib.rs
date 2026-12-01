@@ -307,6 +307,31 @@ pub struct GuestNet {
     pub v6: Option<GuestNet6>,
 }
 
+/// `pumasi-guest net-relay` (1.27): the command that gives a Docker task
+/// with an allow list its network. Run as the entrypoint of a helper
+/// container without a network of its own, it makes a TAP device (`eth0`)
+/// in that container's namespace, brings it up with [`RelaySpec::net`],
+/// points `/etc/resolv.conf` at the gateway, writes [`RELAY_READY`] to its
+/// standard output, and then carries the device's Ethernet frames over
+/// its standard input and output in QEMU's stream framing (a 4-byte
+/// big-endian length, then the frame). The task's container joins the
+/// helper's namespace (`--network container:...`), so all it reaches is
+/// the agent's gateway at the other end of the pipe. With [`RELAY_PROBE`]
+/// instead of a spec it only checks that it can make the device.
+pub const RELAY_COMMAND: &str = "net-relay";
+/// What the relay prints once the device is up (before any frame).
+pub const RELAY_READY: &[u8; 8] = b"PMNETUP\n";
+/// The argument that only checks for TAP devices.
+pub const RELAY_PROBE: &str = "--probe";
+
+/// The relay's settings, as JSON in its one argument.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelaySpec {
+    pub net: GuestNet,
+    /// The device's MAC address (the gateway's guest address).
+    pub mac: [u8; 6],
+}
+
 /// The guest's IPv6 address and default route (1.18).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuestNet6 {

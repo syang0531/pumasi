@@ -191,6 +191,19 @@ if [ "$MODE" = service ]; then
 fi
 
 if [ "$MODE" = service ]; then
+  # 1.27: `service logs` (the journal on Linux, the rotating file
+  # elsewhere), and the Windows Event Log's entries for the service.
+  echo "--- the service's log"
+  svc logs agent -n 20 | tee "$WORK/logs.txt"
+  [ -s "$WORK/logs.txt" ] || { echo "service logs printed nothing"; exit 1; }
+  if [ "$OS" = windows ]; then
+    powershell -NoProfile -Command "Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='Pumasi'} -MaxEvents 40 | Format-List TimeCreated,Id,Message" | tee "$WORK/events.txt"
+    grep -q "Pumasi agent started" "$WORK/events.txt"
+    grep -q "Pumasi agent upgraded" "$WORK/events.txt"
+  fi
+fi
+
+if [ "$MODE" = service ]; then
   echo "--- uninstalling the service"
   svc uninstall
   wait_until "the node to go offline" node_offline

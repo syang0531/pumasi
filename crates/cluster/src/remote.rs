@@ -20,7 +20,7 @@ use pumasi_proto::{
     },
 };
 use serde::{Deserialize, Serialize};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::state::{Need, QueueItem, State};
 
@@ -153,6 +153,29 @@ impl State {
                 ),
             );
         }
+        self.schedule();
+    }
+
+    /// Whether the node's Docker tasks can have allow lists and caps
+    /// (1.27).
+    pub fn on_docker_net(&mut self, id: &str, generation: u64, mut net: Result<(), String>) {
+        let Some(n) = self.nodes.get_mut(id) else {
+            return;
+        };
+        if n.generation != generation {
+            return;
+        }
+        if let Err(why) = &mut net {
+            why.truncate(300);
+        }
+        if n.docker_net.as_ref() == Some(&net) {
+            return;
+        }
+        match &net {
+            Ok(()) => info!(node = %id, "Docker allow lists available"),
+            Err(why) => debug!(node = %id, %why, "no Docker allow lists"),
+        }
+        n.docker_net = Some(net);
         self.schedule();
     }
 

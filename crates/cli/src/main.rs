@@ -2,9 +2,11 @@
 //! admin CLI.
 
 mod energy_cmd;
+mod eventlog;
 mod follow;
 mod gpu_cmd;
 mod ha_cmd;
+mod logfile;
 mod manage;
 mod monitor;
 mod own_upgrade;
@@ -1556,7 +1558,13 @@ fn main() {
     // Under the Windows service manager there is no console: log to a file
     // and hand the main thread to the service dispatcher.
     #[cfg(windows)]
-    if let Cmd::Service(service::ServiceCmd::Run { role, args }) = &cli.cmd {
+    if let Cmd::Service(service::ServiceCmd::Run {
+        role,
+        user_session,
+        user_child,
+        args,
+    }) = &cli.cmd
+    {
         let home = match home_dir(&cli.home) {
             Ok(h) => h,
             Err(e) => {
@@ -1564,13 +1572,14 @@ fn main() {
                 std::process::exit(1);
             }
         };
+        // The agent of `service install --user` (1.27): a small process
+        // that keeps the agent running in a child.
+        if *user_session {
+            std::process::exit(service::user_session::supervise(*role, &home, args));
+        }
+        // The log rotates at its cap (1.27).
         let log = role.log_file(&home);
-        let _ = std::fs::create_dir_all(home.join("logs"));
-        match std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log)
-        {
+        match logfile::RotatingFile::open(&log) {
             Ok(file) => tracing_subscriber::fmt()
                 .with_env_filter(filter)
                 .with_target(false)
@@ -1585,6 +1594,9 @@ fn main() {
                 .finish()
                 .with(quiet_shutdown())
                 .init(),
+        }
+        if *user_child {
+            std::process::exit(service::user_session::run_child(*role, home, args.clone()));
         }
         std::process::exit(service::windows::run(*role, home, args.clone()));
     }
@@ -1725,7 +1737,13 @@ async fn run(cli: Cli) -> Result<i32> {
     // the options in its options file. The Windows service manager's
     // entry point is taken in `main`.
     #[cfg(not(windows))]
-    if let Cmd::Service(service::ServiceCmd::Run { role, args }) = &cli.cmd {
+    if let Cmd::Service(service::ServiceCmd::Run { role, args, .. }) = &cli.cmd {
+        // launchd sends the output to the log file; the service takes it
+        // over to rotate it at its cap (1.27). systemd has the journal.
+        #[cfg(target_os = "macos")]
+        if let Err(e) = logfile::redirect_stdio(&role.log_file(&home)) {
+            eprintln!("note: the log will not rotate: {e}");
+        }
         note_options_file(*role, &home, args);
         let options = service::run_options(*role, &home, args.clone())?;
         let cmd = parse_service_args(*role, &options)?;
@@ -2796,6 +2814,7 @@ async fn agent(
             };
             c
         }),
+        vm_dir: Some(opts.vm.config(home).dir),
         bench,
         upgrade: own_exe().map(|exe| UpgradeConfig {
             exe,
@@ -2868,6 +2887,13 @@ async fn agent(
         AgentExit::Reconfigured => eprintln!("restarting with the new settings"),
     }
     if in_service {
+        // The Windows Event Log (1.27).
+        let (event, detail) = match &exit {
+            AgentExit::Upgraded { version } => (eventlog::Event::Upgraded, format!("to {version}")),
+            AgentExit::RolledBack { reason } => (eventlog::Event::RolledBack, reason.clone()),
+            AgentExit::Reconfigured => (eventlog::Event::Restarting, "with new settings".into()),
+        };
+        eventlog::record(service::Role::Agent, event, &detail);
         return Ok(service::RESTART_EXIT_CODE);
     }
     let exe = exe.context("restart: unknown binary path")?;
@@ -3339,6 +3365,12 @@ fn service_cmd(home: &Path, cmd: service::ServiceCmd) -> Result<i32> {
         } => service::install_rapl(&group, add_user.as_deref(), dry_run),
         ServiceCmd::Uninstall { role, scope } => service::uninstall(role, scope),
         ServiceCmd::Status { role, scope } => service::status(role, scope),
+        ServiceCmd::Logs {
+            role,
+            follow,
+            lines,
+            scope,
+        } => service::logs(role, scope, follow, lines, home),
         ServiceCmd::Run { role, .. } => {
             bail!(
                 "`service run` is what the service manager runs; use `pumasi {}`",

@@ -680,6 +680,11 @@ pub enum FromAgent {
     /// What happened on the node's GPUs since the last of these: Xid
     /// errors, ECC errors, throttling, PCIe replays.
     GpuHealth(Vec<crate::gpuwatch::GpuEvent>),
+    // Minor 16 (1.27) from here; sent only by agents with Docker allowed.
+    /// Whether the node's Docker tasks can have an allow list and a cap
+    /// (they go through the agent's gateway), or why not. Sent after each
+    /// [`FromAgent::Executors`].
+    DockerNet(Result<(), String>),
 }
 
 // ---------------------------------------------------------------------------

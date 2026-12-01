@@ -1002,6 +1002,17 @@ async fn handle(State(st): State<St>, req: Request) -> Response {
             resp.headers_mut().insert(header::CONTENT_LENGTH, len);
         }
     }
+    tracing::debug!(
+        "dav {} {} depth={} -> {}",
+        parts.method,
+        parts.uri.path(),
+        parts
+            .headers
+            .get("depth")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("-"),
+        resp.status().as_u16()
+    );
     let h = resp.headers_mut();
     h.insert(header::SERVER, HeaderValue::from_static("pumasi"));
     h.insert("dav", HeaderValue::from_static("1, 2"));

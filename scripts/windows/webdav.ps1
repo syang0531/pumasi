@@ -55,6 +55,8 @@ function Wait-For($what, [scriptblock]$check) {
 try {
   $ticketFile = Join-Path $env:PUMASI_HOME 'cluster\admin.ticket'
   Wait-For 'the control plane' { Test-Path $ticketFile }
+  # Each WebDAV request in ui.err, for when the redirector misbehaves.
+  $env:PUMASI_LOG = 'pumasi_dashboard::dav=debug,info'
   $ui = Start-Process $Bin -ArgumentList @('ui', '--listen', "127.0.0.1:$uiport", '--no-open') `
     -RedirectStandardOutput (Join-Path $work 'ui.log') -RedirectStandardError (Join-Path $work 'ui.err') -PassThru -NoNewWindow
   Wait-For 'the dashboard' { (Invoke-WebRequest -UseBasicParsing "http://127.0.0.1:$uiport/healthz").StatusCode -eq 200 }
@@ -79,9 +81,20 @@ try {
     Copy-Item 'Z:\windata\sub\random.bin' $back
     if ((Get-FileHash $src).Hash -ne (Get-FileHash $back).Hash) { throw 'a file came back different' }
     if ((Get-Content 'Z:\windata\renamed.txt' -Raw) -ne 'hello from windows') { throw 'the renamed file is wrong' }
-    $names = (Get-ChildItem 'Z:\windata' -Recurse | ForEach-Object Name) -join ','
-    Write-Host "listed: $names"
-    if ($names -notmatch 'renamed.txt' -or $names -notmatch 'random.bin') { throw "unexpected listing $names" }
+    # Listed the way Explorer lists (FindFirstFile, through cmd's dir),
+    # with each name's characters spelled out so an odd one shows.
+    $names = @()
+    foreach ($dir in 'Z:\windata', 'Z:\windata\sub') {
+      $out = cmd /c dir /a /b $dir
+      if ($LASTEXITCODE -ne 0) { throw "dir $dir failed ($LASTEXITCODE)" }
+      foreach ($n in $out) {
+        Write-Host ("listed {0}: [{1}] {2}" -f $dir, $n, (($n.ToCharArray() | ForEach-Object { [int]$_ }) -join ' '))
+        $names += $n
+      }
+    }
+    $bad = $names | Where-Object { $_ -notin 'renamed.txt', 'sub', 'random.bin' }
+    if ($bad) { throw "unexpected names in the listing: $($bad -join ', ')" }
+    if ($names -notcontains 'renamed.txt' -or $names -notcontains 'random.bin') { throw "missing from the listing: $($names -join ', ')" }
   } finally {
     net use Z: /delete /y | Out-Host
   }
@@ -89,9 +102,11 @@ try {
   Write-Host $ls
   if ($ls -notmatch 'windata') { throw 'the folder is not a dataset' }
   Write-Host 'ok   WebClient: net use, mkdir, copy, rename, read back, dataset made'
+  Write-Host '=== WebDAV requests'
+  Get-Content (Join-Path $work 'ui.err') | Select-String 'dav ' | Select-Object -Last 80 | Out-Host
 } catch {
   foreach ($f in Get-ChildItem $work -Filter '*.*' -File) {
-    if ($f.Extension -in '.log', '.err') { Write-Host "=== $($f.Name)"; Get-Content $f.FullName -Tail 40 | Out-Host }
+    if ($f.Extension -in '.log', '.err') { Write-Host "=== $($f.Name)"; Get-Content $f.FullName -Tail 150 | Out-Host }
   }
   throw
 } finally {

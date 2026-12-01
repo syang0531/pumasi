@@ -89,7 +89,7 @@ pub(crate) fn mig_gpus(parent: &GpuInfo, parent_sms: u32, slices: &[MigSlice]) -
         .collect()
 }
 
-fn candidates() -> Vec<String> {
+pub(crate) fn candidates() -> Vec<String> {
     if cfg!(windows) {
         let mut v = vec!["nvml.dll".to_string()];
         if let Some(pf) = std::env::var_os("ProgramW6432").or(std::env::var_os("ProgramFiles")) {
@@ -356,7 +356,18 @@ pub struct Sampler {
     util: Option<DeviceFn<Utilization>>,
     temp: Option<unsafe extern "C" fn(Device, c_uint, *mut c_uint) -> Ret>,
     power: Option<DeviceFn<c_uint>>,
+    /// Running compute and graphics processes, and the size of each
+    /// entry (1.25).
+    compute_procs: Option<(ProcsFn, usize)>,
+    graphics_procs: Option<(ProcsFn, usize)>,
+    proc_util: Option<ProcUtilFn>,
+    /// The newest per-process sample seen, by PCI address.
+    last_seen: std::collections::HashMap<String, u64>,
 }
+
+type ProcsFn = unsafe extern "C" fn(Device, *mut c_uint, *mut c_void) -> Ret;
+type ProcUtilFn = unsafe extern "C" fn(Device, *mut c_void, *mut c_uint, u64) -> Ret;
+const NVML_ERROR_INSUFFICIENT_SIZE: Ret = 7;
 
 // NVML is thread-safe; the pointers are into a library this owns.
 unsafe impl Send for Sampler {}
@@ -377,6 +388,44 @@ impl Sampler {
             let util = lib.get(b"nvmlDeviceGetUtilizationRates\0").ok().map(|s| *s);
             let temp = lib.get(b"nvmlDeviceGetTemperature\0").ok().map(|s| *s);
             let power = lib.get(b"nvmlDeviceGetPowerUsage\0").ok().map(|s| *s);
+            use super::per_task::{NVML_PROCESS_INFO_V1, NVML_PROCESS_INFO_V2};
+            let procs = |names: [(&[u8], usize); 3]| -> Option<(ProcsFn, usize)> {
+                names
+                    .into_iter()
+                    .find_map(|(n, size)| lib.get::<ProcsFn>(n).ok().map(|f| (*f, size)))
+            };
+            let compute_procs = procs([
+                (
+                    b"nvmlDeviceGetComputeRunningProcesses_v3\0",
+                    NVML_PROCESS_INFO_V2,
+                ),
+                (
+                    b"nvmlDeviceGetComputeRunningProcesses_v2\0",
+                    NVML_PROCESS_INFO_V2,
+                ),
+                (
+                    b"nvmlDeviceGetComputeRunningProcesses\0",
+                    NVML_PROCESS_INFO_V1,
+                ),
+            ]);
+            let graphics_procs = procs([
+                (
+                    b"nvmlDeviceGetGraphicsRunningProcesses_v3\0",
+                    NVML_PROCESS_INFO_V2,
+                ),
+                (
+                    b"nvmlDeviceGetGraphicsRunningProcesses_v2\0",
+                    NVML_PROCESS_INFO_V2,
+                ),
+                (
+                    b"nvmlDeviceGetGraphicsRunningProcesses\0",
+                    NVML_PROCESS_INFO_V1,
+                ),
+            ]);
+            let proc_util = lib
+                .get::<ProcUtilFn>(b"nvmlDeviceGetProcessUtilization\0")
+                .ok()
+                .map(|s| *s);
             if init() != 0 {
                 return None;
             }
@@ -390,8 +439,78 @@ impl Sampler {
                 util,
                 temp,
                 power,
+                compute_procs,
+                graphics_procs,
+                proc_util,
+                last_seen: Default::default(),
             })
         }
+    }
+
+    /// Each NVIDIA GPU's processes by PCI address (1.25): the memory each
+    /// holds and its SM use since the last call.
+    pub fn processes(&mut self) -> Vec<(String, super::per_task::Procs)> {
+        use super::per_task::{
+            NVML_UTIL_SAMPLE, nvml_procs, parse_nvml_processes, parse_nvml_samples,
+        };
+        let mut out = Vec::new();
+        // SAFETY: NVML calls on handles it gave, with buffers of the size
+        // it asked for (and a few entries more, for processes that start
+        // in between).
+        unsafe {
+            let mut n: c_uint = 0;
+            if (self.count)(&mut n) != 0 {
+                return out;
+            }
+            for i in 0..n {
+                let mut d: Device = std::ptr::null_mut();
+                if (self.handle)(i, &mut d) != 0 {
+                    continue;
+                }
+                let Some(pci) = self.pci.and_then(|f| {
+                    let mut p: PciInfo = std::mem::zeroed();
+                    (f(d, &mut p) == 0).then(|| normalize_pci(&cstr(&p.bus_id)))
+                }) else {
+                    continue;
+                };
+                let mut running = Vec::new();
+                for (f, size) in [self.compute_procs, self.graphics_procs]
+                    .into_iter()
+                    .flatten()
+                {
+                    let mut count: c_uint = 0;
+                    let rc = f(d, &mut count, std::ptr::null_mut());
+                    if rc != NVML_ERROR_INSUFFICIENT_SIZE || count == 0 {
+                        continue;
+                    }
+                    count += 8;
+                    let mut buf = vec![0u8; count as usize * size];
+                    if f(d, &mut count, buf.as_mut_ptr().cast()) == 0 {
+                        running.extend(parse_nvml_processes(&buf, count as usize, size));
+                    }
+                }
+                let mut samples = Vec::new();
+                if let Some(f) = self.proc_util {
+                    let since = self.last_seen.get(&pci).copied().unwrap_or(0);
+                    let mut count: c_uint = 0;
+                    let rc = f(d, std::ptr::null_mut(), &mut count, since);
+                    if rc == NVML_ERROR_INSUFFICIENT_SIZE && count > 0 {
+                        count += 8;
+                        let mut buf = vec![0u8; count as usize * NVML_UTIL_SAMPLE];
+                        if f(d, buf.as_mut_ptr().cast(), &mut count, since) == 0 {
+                            samples = parse_nvml_samples(&buf, count as usize);
+                        }
+                    }
+                    if let Some(newest) = samples.iter().map(|s| s.1).max() {
+                        self.last_seen.insert(pci.clone(), newest);
+                    }
+                }
+                if !running.is_empty() || !samples.is_empty() {
+                    out.push((pci, nvml_procs(&running, &samples)));
+                }
+            }
+        }
+        out
     }
 
     /// Each NVIDIA GPU by PCI address (`index` left 0).

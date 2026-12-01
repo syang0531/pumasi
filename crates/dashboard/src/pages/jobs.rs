@@ -668,6 +668,7 @@ fn attempts_section(
                         (format_size(u.net_rx_bytes.unwrap_or(0))) " / " (format_size(u.net_tx_bytes.unwrap_or(0)))
                     } }
                     td class="energy" { @if let Some(e) = r.energy_of(t.index, a.attempt) { (e.describe()) } }
+                    td class="gpu" { @if let Some(g) = r.gpu_of(t.index, a.attempt) { (g.describe()) } }
                 }
             }
         })
@@ -678,10 +679,38 @@ fn attempts_section(
         .filter(|t| !t.overasked.is_empty())
         .take(5)
         .collect();
+    // What the runs did on their GPUs (1.25), and runs on part of a GPU
+    // that used more than their part.
+    let gpu_peak = r
+        .gpu
+        .iter()
+        .filter_map(|(_, _, g)| g.peak_memory_bytes())
+        .max();
+    let over_share: Vec<(u32, String)> = r
+        .tasks
+        .iter()
+        .filter_map(|t| {
+            let a = t.attempts.last()?;
+            let g = r.gpu_of(t.index, a.attempt)?;
+            Some(
+                pumasi_proto::gpuwatch::over_share(g, a.wall_ms)
+                    .into_iter()
+                    .map(move |n| (t.index, n)),
+            )
+        })
+        .flatten()
+        .take(10)
+        .collect();
     html! {
         h2 { (l.t("Attempts and usage", "시도와 사용량")) }
         @if !r.total.is_empty() { p class="dim" #job-usage { (l.t("Used in all:", "전체 사용량:")) " " (r.total.describe()) } }
         @if !r.total_energy.is_empty() { p class="dim" #job-energy { (l.t("Energy in all:", "전체 전력량:")) " " (r.total_energy.describe()) } }
+        @if let Some(ms) = r.total_gpu_ms() { p class="dim" #job-gpu { (l.t("GPU time in all:", "전체 GPU 시간:")) " " (pumasi_proto::attempt::format_cpu(ms))
+            @if let Some(b) = gpu_peak { " · " (l.t("up to", "실행당 최대")) " " (format_size(b)) " " (l.t("GPU memory in a run", "GPU 메모리")) }
+        } } @else if let Some(b) = gpu_peak { p class="dim" #job-gpu { (l.t("GPU memory:", "GPU 메모리:")) " " (l.t("up to", "실행당 최대")) " " (format_size(b)) } }
+        @for (task, note) in &over_share {
+            div class="flash info" data-over-share=(task) { "#" (task) ": " (note) }
+        }
         @for t in &hints {
             @for h in &t.overasked {
                 div class="flash info" data-overasked=(t.index) { "#" (t.index) ": " (h) }
@@ -693,7 +722,7 @@ fn attempts_section(
             }
         }
         (table(&[l.t("Task", "태스크"), l.t("Attempt", "시도"), l.t("Node", "노드"), l.t("Ended", "종료"), l.t("Run", "실행"),
-                 "CPU", l.t("Peak memory", "최대 메모리"), l.t("Disk read / written", "디스크 읽기 / 쓰기"), l.t("Net in / out", "네트워크 수신 / 송신"), l.t("Energy", "전력량")],
+                 "CPU", l.t("Peak memory", "최대 메모리"), l.t("Disk read / written", "디스크 읽기 / 쓰기"), l.t("Net in / out", "네트워크 수신 / 송신"), l.t("Energy", "전력량"), "GPU"],
             rows, ""))
         @if r.dropped > 0 { p class="dim" { (r.dropped) " " (l.t("older attempts not kept", "개의 이전 시도는 보관하지 않음")) } }
     }

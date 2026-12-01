@@ -760,6 +760,46 @@ curl -fsS -H "Authorization: Bearer $PUMASI_TICKET" "$PUMASI_URL/api/v1/scores?d
 ```
 <!-- ci: curl -fsS -H "Authorization: Bearer $PUMASI_TICKET" "$PUMASI_URL/api/v1/scores?days=7" | jq -e 'type == "array" and all(.[]; has("node") and has("name") and (.points | type) == "array")' -->
 
+### GPUs: use per run, health and GPU honeypots (1.25)
+
+Since 1.25 `.../runs` also has what each attempt did on its GPUs (`gpu`:
+task, attempt and `{gpus: [{index, name, busy_ms, peak_memory_bytes,
+memory_bytes, share, measure}]}`, where the node could measure it;
+`measure` is `Process` for the run's own processes or `Device` for the
+whole GPU of a run that held it alone):
+<!-- ci: curl -fsS -H "Authorization: Bearer $PUMASI_TICKET" "$PUMASI_URL/api/v1/jobs/$JOB/runs" | jq -e 'has("gpu") and (.gpu | type) == "array"' -->
+
+Cordoned GPUs and the latest events the nodes' NVIDIA GPUs reported (Xid
+and ECC errors, throttling, PCIe replays, a GPU lost). A GPU with three
+hardware errors in a day is cordoned: no new runs go to it until an
+admin clears it:
+
+```sh
+curl -fsS -H "Authorization: Bearer $PUMASI_TICKET" "$PUMASI_URL/api/v1/gpus/health"
+```
+<!-- ci: curl -fsS -H "Authorization: Bearer $PUMASI_TICKET" "$PUMASI_URL/api/v1/gpus/health" | jq -e '(.cordons | type) == "array" and (.events | type) == "array"' -->
+
+Cordon a GPU by hand, or clear one (admin; the GPU by its index on the
+node):
+
+```bash
+curl -fsS -X POST -H "Authorization: Bearer $PUMASI_ADMIN_TICKET" "$PUMASI_URL/api/v1/nodes/node-a/gpus/0/cordon"
+curl -fsS -X POST -H "Authorization: Bearer $PUMASI_ADMIN_TICKET" "$PUMASI_URL/api/v1/nodes/node-a/gpus/0/uncordon"
+```
+<!-- ci: test "$(curl -sS -X POST -H "Authorization: Bearer $PUMASI_ADMIN_TICKET" -o /dev/null -w '%{http_code}' "$PUMASI_URL/api/v1/nodes/node-a/gpus/0/cordon")" != 200 -->
+
+Send a built-in honeypot to a node now, whatever its trust level (admin):
+with `"gpu": true` a GPU one, WGSL over WebGPU for `wasm` or a CUDA image
+for `docker`. Its result shows in `runs` (`POST /api/v1/op` with
+`"Verify"`, or the dashboard's checks page) when it ends:
+
+```sh
+curl -fsS -X POST -H "Authorization: Bearer $PUMASI_ADMIN_TICKET" -H 'Content-Type: application/json' \
+  -d '{"executor": "wasm"}' "$PUMASI_URL/api/v1/nodes/node-a/honeypot"
+```
+<!-- ci: curl -fsS -X POST -H "Authorization: Bearer $PUMASI_ADMIN_TICKET" -H 'Content-Type: application/json' -d '"Verify"' "$PUMASI_URL/api/v1/op" | jq -e 'any(.runs[]; .node_name == "node-a" and .executor == "wasm") and (.gpu_runs | type) == "array"' -->
+<!-- ci: test "$(curl -sS -X POST -H "Authorization: Bearer $PUMASI_TICKET" -H 'Content-Type: application/json' -d '{"executor": "wasm", "gpu": true}' -o /dev/null -w '%{http_code}' "$PUMASI_URL/api/v1/nodes/node-a/honeypot")" != 200 -->
+
 Every route, with its parameters, is in `$PUMASI_URL/api/openapi.json`
 (OpenAPI 3.1), which code generators and tools such as Postman read.
 

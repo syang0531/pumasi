@@ -111,6 +111,9 @@ pub struct TaskIo {
     /// of the CPU's energy (1.22): the container's or VMM's usage sampler
     /// attaches to it.
     pub cpu_feed: crate::energy::CpuFeed,
+    /// Where the run's processes can be found, for what it does on its
+    /// GPUs (1.25): the container's usage sampler gives its cgroup.
+    pub gpu_pids: crate::gpu::per_task::GpuPids,
 }
 
 /// What a microVM task's network carried, written by the executor.
@@ -1523,6 +1526,31 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         crate::webgpu::worker::test_entry();
     }
 
+    /// The built-in GPU honeypot (1.25) gives the answer the control plane
+    /// worked out, and a module without a GPU exits 2.
+    #[test]
+    fn the_builtin_webgpu_honeypot_gives_its_answer() {
+        let one = pumasi_proto::verify::builtin_webgpu(7);
+        let r = run_gpu(&one.wat, None, Limits::default());
+        assert_eq!(r.outcome, Outcome::Exited(2));
+        let Some(gpu) = test_gpu() else { return };
+        for seed in [1u64, 7, 0xdead_beef, u64::MAX] {
+            let b = pumasi_proto::verify::builtin_webgpu(seed);
+            let r = run_gpu(&b.wat, Some(gpu.clone()), Limits::default());
+            assert_eq!(
+                r.outcome,
+                Outcome::Exited(0),
+                "seed {seed}: {}",
+                String::from_utf8_lossy(&r.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&r.stdout),
+                String::from_utf8_lossy(&b.stdout),
+                "seed {seed}"
+            );
+        }
+    }
+
     #[test]
     fn webgpu_without_a_gpu_fails_politely() {
         let r = run_gpu(&gpu_wat(TRIPLE_WGSL, 1024), None, Limits::default());
@@ -1636,6 +1664,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         let two = crate::webgpu::WebGpuTask {
             gpu: one.gpu.clone(),
             adapters: vec![0, 0],
+            pids: Default::default(),
         };
         let r = run_gpu(
             &gpu_wat_on(TRIPLE_WGSL, 1024, 1),

@@ -146,6 +146,9 @@ fn op_name(op: &AdminOp) -> &'static str {
         AlertsFull | AlertsKnown { .. } => "read alerts",
         ScoreHistory { .. } => "read honeypots and scores",
         PushKey => "read the push key",
+        HoneypotSend { .. } => "send honeypots",
+        GpuHealth => "read GPU health",
+        GpuCordon { .. } => "cordon GPUs",
     }
 }
 
@@ -214,6 +217,7 @@ pub fn admit(st: &State, caller: &Caller, op: AdminOp) -> Result<AdminOp> {
             | AlertsKnown { .. }
             | ScoreHistory { .. }
             | PushKey
+            | GpuHealth
             | HaStatus => Ok(op),
             other => Err(denied(caller, &other)),
         },
@@ -349,6 +353,7 @@ fn submitter(st: &State, caller: &Caller, account: &str, op: AdminOp) -> Result<
         | AlertTexts) => op,
         op @ (Status
         | Verify
+        | GpuHealth
         | ScoreHistory { .. }
         | PushKey
         | JobCaps
@@ -508,6 +513,7 @@ pub fn scope(caller: &Caller, resp: AdminResponse) -> AdminResponse {
         AdminResponse::Verify(mut v) => {
             v.honeypots.retain(|h| h.account == *account);
             v.runs.clear();
+            v.gpu_runs.clear();
             v.held.retain(|(a, _)| a == account);
             for s in &mut v.scores {
                 if s.account != *account {

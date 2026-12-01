@@ -18,6 +18,7 @@
 //! | `read(buf, offset: i64, dst, len) -> 0` | waits for earlier dispatches, copies a buffer out |
 //! | `dispatch(shader, bufs, n, x, y, z) -> 0` | runs `x*y*z` workgroups with `n` buffers (`u32` handles at `bufs`) at `@group(0) @binding(0..n)` |
 //! | `wait() -> 0` | waits for every dispatch so far |
+//! | `dispatch_timed(shader, bufs, n, x, y, z) -> i64` | `dispatch`, then waits and answers the GPU time of the pass in nanoseconds (1.25, adapters with `timestamp-query`) |
 //! | `release(handle) -> 0` | frees a shader or buffer |
 //! | `error(ptr, cap) -> len` | the last failure's message |
 //!

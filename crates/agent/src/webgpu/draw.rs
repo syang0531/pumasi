@@ -553,9 +553,16 @@ fn copy_of(tex: &wgpu::Texture, region: [u32; 7]) -> std::result::Result<Copy, S
         return Err("a texture copy needs a width, height and depth".into());
     }
     let format = tex.format();
-    if format.block_dimensions() != (1, 1) {
+    // Compressed formats (1.25) copy whole blocks: the region starts and
+    // ends on block edges, and rows are rows of blocks.
+    let (bw, bh) = format.block_dimensions();
+    if !(x.is_multiple_of(bw)
+        && y.is_multiple_of(bh)
+        && w.is_multiple_of(bw)
+        && h.is_multiple_of(bh))
+    {
         return Err(format!(
-            "{format:?} textures cannot be copied by the host API"
+            "{format:?} is copied in blocks of {bw}x{bh}: the region must start and end on them"
         ));
     }
     let (aspect, texel) = match format.block_copy_size(None) {
@@ -565,7 +572,9 @@ fn copy_of(tex: &wgpu::Texture, region: [u32; 7]) -> std::result::Result<Copy, S
             None => return Err(format!("{format:?} textures cannot be copied")),
         },
     };
-    let row = w.checked_mul(texel).ok_or("the copy's rows are too long")?;
+    let row = (w / bw)
+        .checked_mul(texel)
+        .ok_or("the copy's rows are too long")?;
     Ok(Copy {
         mip,
         origin: wgpu::Origin3d { x, y, z },
@@ -576,7 +585,7 @@ fn copy_of(tex: &wgpu::Texture, region: [u32; 7]) -> std::result::Result<Copy, S
         },
         aspect,
         row,
-        rows: h,
+        rows: h / bh,
     })
 }
 
@@ -911,6 +920,11 @@ mod tests {
 
     /// The first adapter, software ones included, served on a thread.
     fn client() -> Option<Client> {
+        client_info().map(|(c, _)| c)
+    }
+
+    /// A client and the features its device was opened with.
+    fn client_info() -> Option<(Client, Vec<String>)> {
         let mut notes = Vec::new();
         let gpu = crate::webgpu::WebGpu::detect(
             crate::webgpu::Options {
@@ -935,8 +949,19 @@ mod tests {
             info: "{}".into(),
             tag: 0,
         };
-        assert!(matches!(call(&mut c, open), Resp::Info(_)));
-        Some(c)
+        let Resp::Info(info) = call(&mut c, open) else {
+            panic!("the device did not open");
+        };
+        let info: serde_json::Value = serde_json::from_str(&info).unwrap();
+        let features = info["features"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|f| f.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some((c, features))
     }
 
     fn call(c: &mut Client, req: Req) -> Resp {
@@ -1252,6 +1277,114 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
             },
         ) {
             Resp::Fail(m) => assert!(m.contains("memory limit"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// 1.25: what the device was opened with is listed, a timed dispatch
+    /// answers a GPU time where the adapter has timestamps (and says why
+    /// not where it has none), and compressed textures copy in blocks
+    /// where the adapter has BC.
+    #[test]
+    fn timestamps_and_compressed_textures() {
+        let Some((mut c, features)) = client_info() else {
+            return;
+        };
+        let fill = value(
+            &mut c,
+            Req::Shader {
+                src: "@group(0) @binding(0) var<storage, read_write> v: array<u32>;\n\
+                      @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) i: vec3<u32>) \
+                      { if (i.x < arrayLength(&v)) { v[i.x] = i.x * 7u; } }"
+                    .into(),
+                entry: "main".into(),
+            },
+        );
+        let buf = value(&mut c, Req::Buffer { size: 4096 });
+        let timed = Req::DispatchTimed {
+            shader: fill,
+            bufs: vec![buf],
+            x: 16,
+            y: 1,
+            z: 1,
+        };
+        match call(&mut c, timed) {
+            Resp::Data(ns) if features.contains(&"timestamp-query".to_string()) => {
+                assert_eq!(ns.len(), 8);
+            }
+            Resp::Fail(m) => {
+                assert!(!features.contains(&"timestamp-query".to_string()), "{m}");
+                assert!(m.contains("timestamp-query"), "{m}");
+                // Refused before dispatching: run it untimed so the
+                // buffer is filled (GPUs without timestamps, such as the
+                // macOS runners' paravirtual one).
+                value(
+                    &mut c,
+                    Req::Dispatch {
+                        shader: fill,
+                        bufs: vec![buf],
+                        x: 16,
+                        y: 1,
+                        z: 1,
+                    },
+                );
+                value(&mut c, Req::Wait);
+            }
+            other => panic!("{other:?} with {features:?}"),
+        }
+        match call(
+            &mut c,
+            Req::Read {
+                buf,
+                offset: 4,
+                len: 4,
+            },
+        ) {
+            Resp::Data(d) => assert_eq!(d, 7u32.to_le_bytes(), "the dispatch ran"),
+            other => panic!("{other:?}"),
+        }
+        if !features.contains(&"texture-compression-bc".to_string()) {
+            eprintln!("no BC textures here: {features:?}");
+            return;
+        }
+        let tex = value(
+            &mut c,
+            Req::Texture {
+                json: r#"{"size":[8,8],"format":"bc1-rgba-unorm","usage":3}"#.into(),
+            },
+        );
+        // 2x2 blocks of 8 bytes.
+        let blocks: Vec<u8> = (0..32).collect();
+        value(
+            &mut c,
+            Req::WriteTexture {
+                tex,
+                region: [0, 0, 0, 0, 8, 8, 1],
+                data: blocks.clone(),
+            },
+        );
+        match call(
+            &mut c,
+            Req::ReadTexture {
+                tex,
+                region: [0, 4, 0, 0, 4, 8, 1],
+            },
+        ) {
+            Resp::Data(d) => {
+                let right: Vec<u8> = [8..16, 24..32].into_iter().flatten().collect();
+                assert_eq!(d, right, "the right column of blocks");
+            }
+            other => panic!("{other:?}"),
+        }
+        match call(
+            &mut c,
+            Req::WriteTexture {
+                tex,
+                region: [0, 1, 0, 0, 4, 4, 1],
+                data: vec![0; 8],
+            },
+        ) {
+            Resp::Fail(m) => assert!(m.contains("blocks of 4x4"), "{m}"),
             other => panic!("{other:?}"),
         }
     }

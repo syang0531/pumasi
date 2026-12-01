@@ -102,9 +102,10 @@ impl Sampler {
         Self { shared, stop, task }
     }
 
-    /// A container started by the Docker CLI `bin`.
-    pub fn docker(bin: String, name: String) -> Self {
-        Self::spawn(|shared, stop| tokio::spawn(docker_loop(bin, name, shared, stop)))
+    /// A container started by the Docker CLI `bin`. Its cgroup, once
+    /// found, tells `pids` the container's processes (1.25).
+    pub fn docker(bin: String, name: String, pids: crate::gpu::per_task::GpuPids) -> Self {
+        Self::spawn(|shared, stop| tokio::spawn(docker_loop(bin, name, shared, stop, pids)))
     }
 
     /// A process (a microVM's VMM).
@@ -130,7 +131,13 @@ async fn nap(d: Duration, stop: &AtomicBool) {
     }
 }
 
-async fn docker_loop(bin: String, name: String, shared: Arc<Mutex<RunUse>>, stop: Arc<AtomicBool>) {
+async fn docker_loop(
+    bin: String,
+    name: String,
+    shared: Arc<Mutex<RunUse>>,
+    stop: Arc<AtomicBool>,
+    pids: crate::gpu::per_task::GpuPids,
+) {
     // The container's main process, once it runs.
     let mut cgroup = None;
     for _ in 0..20 {
@@ -139,6 +146,12 @@ async fn docker_loop(bin: String, name: String, shared: Arc<Mutex<RunUse>>, stop
         }
         if let Some(pid) = container_pid(&bin, &name).await {
             cgroup = Cgroup::of(pid);
+            if let Some(dir) = cgroup
+                .as_ref()
+                .and_then(|c| c.v2.clone().or(c.v1_memory.clone()))
+            {
+                pids.set_cgroup(dir);
+            }
             break;
         }
         nap(Duration::from_millis(250), &stop).await;

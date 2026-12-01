@@ -503,7 +503,7 @@ pub struct TaskTiming {
 
 /// What follows a [`FromAgent::Report`] in its frame (1.4). Fields are
 /// only ever added at the end.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReportTail {
     pub timing: TaskTiming,
     /// What a microVM task's network carried, signed by the node (1.18).
@@ -515,6 +515,9 @@ pub struct ReportTail {
     /// agent ends before it.
     #[serde(default, deserialize_with = "crate::wire::trailing")]
     pub energy: Option<crate::energy::RunEnergy>,
+    /// What the run did on its GPUs (1.25). Shown, not billed.
+    #[serde(default, deserialize_with = "crate::wire::trailing")]
+    pub gpu: Option<crate::gpuwatch::RunGpu>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -667,6 +670,10 @@ pub enum FromAgent {
     /// (none where they cannot be read), sent between it and
     /// [`FromAgent::MetricsExtra`].
     Fans(Vec<crate::monitor::Fan>),
+    // Minor 14 (1.25) from here.
+    /// What happened on the node's GPUs since the last of these: Xid
+    /// errors, ECC errors, throttling, PCIe replays.
+    GpuHealth(Vec<crate::gpuwatch::GpuEvent>),
 }
 
 // ---------------------------------------------------------------------------
@@ -1445,6 +1452,26 @@ pub enum AdminOp {
     AlertsKnown {
         formats: u8,
     },
+    // 1.25 from here.
+    /// Sends a built-in honeypot to one node now, whatever its trust
+    /// level (owner machines too): a GPU one (WGSL over WebGPU for
+    /// `Wasm`, a CUDA image for `Docker`) with `gpu`. Answers like
+    /// [`AdminOp::Verify`]; the run shows in its `runs` when it ends.
+    HoneypotSend {
+        node: String,
+        executor: crate::job::Executor,
+        gpu: bool,
+    },
+    /// Cordoned GPUs and the latest GPU events
+    /// ([`AdminResponse::GpuHealth`]).
+    GpuHealth,
+    /// Cordons a node's GPU (no new runs go to it) or clears it (the
+    /// node: a name or an id prefix). Answers like [`AdminOp::GpuHealth`].
+    GpuCordon {
+        node: String,
+        gpu: u32,
+        cordon: bool,
+    },
 }
 
 /// The longest [`AdminOp::JobWait`] and [`AdminOp::LogsWait`] (1.19):
@@ -1897,6 +1924,8 @@ pub enum AdminResponse {
     /// An uncompressed P-256 public key, base64url without padding (the
     /// `applicationServerKey` of `pushManager.subscribe`).
     PushKey(String),
+    // 1.25 from here.
+    GpuHealth(Box<crate::gpuwatch::GpuHealthView>),
 }
 
 /// One task of a job: the node it ran on by name, and how long each part

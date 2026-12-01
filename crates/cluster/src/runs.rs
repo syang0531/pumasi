@@ -18,6 +18,7 @@ use pumasi_proto::attempt::{
     TaskRunsView,
 };
 use pumasi_proto::energy::RunEnergy;
+use pumasi_proto::gpuwatch::RunGpu;
 use pumasi_proto::job::JobId;
 use pumasi_proto::monitor::EventLevel;
 use pumasi_proto::msg::{Outcome, TaskRef, TaskState};
@@ -80,6 +81,10 @@ pub struct TaskRunsRecord {
     /// 1.21 record reads with none.
     #[serde(default, deserialize_with = "pumasi_proto::wire::trailing")]
     pub energy: Vec<(u32, RunEnergy)>,
+    /// What attempts did on their GPUs, by attempt number (1.25), for the
+    /// attempts still kept. Last, likewise.
+    #[serde(default, deserialize_with = "pumasi_proto::wire::trailing")]
+    pub gpu: Vec<(u32, RunGpu)>,
 }
 
 /// Runtime state of retries and runs.
@@ -92,6 +97,8 @@ pub(crate) struct RunState {
     pub report_use: HashMap<TaskRef, RunUse>,
     /// What runs drew, likewise (1.22).
     pub report_energy: HashMap<TaskRef, RunEnergy>,
+    /// What runs did on their GPUs, likewise (1.25).
+    pub report_gpu: HashMap<TaskRef, RunGpu>,
 }
 
 fn now_ms() -> u64 {
@@ -245,6 +252,7 @@ impl State {
             rec.dropped += n as u32;
             let first = rec.attempts.first().map_or(0, |a| a.attempt);
             rec.energy.retain(|(a, _)| *a >= first);
+            rec.gpu.retain(|(a, _)| *a >= first);
         }
         self.persist_runs(r.job, r.index);
     }
@@ -256,6 +264,7 @@ impl State {
         }
         let usage = self.runs.report_use.remove(&r);
         let energy = self.runs.report_energy.remove(&r);
+        let gpu = self.runs.report_gpu.remove(&r);
         let Some(rec) = self.runs.tasks.get_mut(&(r.job, r.index)) else {
             return;
         };
@@ -275,6 +284,10 @@ impl State {
         if let Some(e) = energy.filter(|e| !e.is_empty()) {
             rec.energy.retain(|(n, _)| *n != r.attempt);
             rec.energy.push((r.attempt, e));
+        }
+        if let Some(g) = gpu.filter(|g| !g.is_empty()) {
+            rec.gpu.retain(|(n, _)| *n != r.attempt);
+            rec.gpu.push((r.attempt, g));
         }
         self.persist_runs(r.job, r.index);
     }
@@ -389,6 +402,18 @@ impl State {
             .is_some_and(|n| n.generation == generation && n.running.contains_key(&task));
         if running {
             self.runs.report_energy.insert(task, e);
+        }
+    }
+
+    /// What the node measured a run did on its GPUs (1.25), kept until
+    /// its report counts.
+    pub fn note_gpu(&mut self, node_id: &str, generation: u64, task: TaskRef, g: RunGpu) {
+        let running = self
+            .nodes
+            .get(node_id)
+            .is_some_and(|n| n.generation == generation && n.running.contains_key(&task));
+        if running {
+            self.runs.report_gpu.insert(task, g);
         }
     }
 
@@ -699,6 +724,9 @@ impl State {
             for (attempt, e) in &r.energy {
                 v.total_energy.add(e);
                 v.energy.push((i as u32, *attempt, *e));
+            }
+            for (attempt, g) in &r.gpu {
+                v.gpu.push((i as u32, *attempt, g.clone()));
             }
             let overasked = r
                 .attempts

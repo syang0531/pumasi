@@ -213,6 +213,15 @@ pub(crate) enum Req {
     Render {
         json: String,
     },
+    /// [`Req::Dispatch`] that waits for the GPU and answers how long the
+    /// pass took on it, in nanoseconds (1.25, `timestamp-query`).
+    DispatchTimed {
+        shader: i32,
+        bufs: Vec<i32>,
+        x: u32,
+        y: u32,
+        z: u32,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -357,19 +366,45 @@ impl Object {
 
 /// The optional features a task's device gets when its adapter has them.
 pub(crate) fn wanted_features() -> wgpu::Features {
-    wgpu::Features::SHADER_F16 | wgpu::Features::SUBGROUP
+    FEATURES
+        .iter()
+        .fold(wgpu::Features::empty(), |a, (f, _)| a | *f)
 }
+
+/// The optional wgpu features a device is opened with, and their proto
+/// names (1.10, and 1.25 from timestamps on).
+const FEATURES: [(wgpu::Features, WebGpuFeature); 7] = [
+    (wgpu::Features::SHADER_F16, WebGpuFeature::ShaderF16),
+    (wgpu::Features::SUBGROUP, WebGpuFeature::Subgroups),
+    (
+        wgpu::Features::TIMESTAMP_QUERY,
+        WebGpuFeature::TimestampQuery,
+    ),
+    (
+        wgpu::Features::FLOAT32_FILTERABLE,
+        WebGpuFeature::Float32Filterable,
+    ),
+    (
+        wgpu::Features::TEXTURE_COMPRESSION_BC,
+        WebGpuFeature::TextureCompressionBc,
+    ),
+    (
+        wgpu::Features::TEXTURE_COMPRESSION_ETC2,
+        WebGpuFeature::TextureCompressionEtc2,
+    ),
+    (
+        wgpu::Features::TEXTURE_COMPRESSION_ASTC,
+        WebGpuFeature::TextureCompressionAstc,
+    ),
+];
 
 /// The proto names of `features`.
 pub(crate) fn feature_names(features: wgpu::Features) -> Vec<WebGpuFeature> {
-    let mut out = Vec::new();
-    if features.contains(wgpu::Features::SHADER_F16) {
-        out.push(WebGpuFeature::ShaderF16);
-    }
-    if features.contains(wgpu::Features::SUBGROUP) {
-        out.push(WebGpuFeature::Subgroups);
-    }
-    out
+    FEATURES
+        .iter()
+        .filter(|(f, _)| features.contains(*f))
+        .map(|(_, n)| *n)
+        .collect()
 }
 
 /// Opens a device with the adapter's own limits and the optional features
@@ -682,47 +717,18 @@ fn call(s: &mut Session, req: Req) -> std::result::Result<Resp, String> {
             y,
             z,
         } => {
-            if bufs.len() > 64 {
-                return Err("at most 64 buffers per dispatch".into());
-            }
-            let pipeline = match s.object(shader)? {
-                Object::Shader(p) => p,
-                o => return Err(format!("{shader} is {}, not a compute shader", o.kind())),
-            };
-            let mut buffers = Vec::with_capacity(bufs.len());
-            for h in &bufs {
-                buffers.push(s.buffer(*h)?.0);
-            }
-            let index = scoped(&s.device, || {
-                let group = (!buffers.is_empty()).then(|| {
-                    let entries: Vec<wgpu::BindGroupEntry> = buffers
-                        .iter()
-                        .enumerate()
-                        .map(|(i, b)| wgpu::BindGroupEntry {
-                            binding: i as u32,
-                            resource: b.as_entire_binding(),
-                        })
-                        .collect();
-                    s.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("task"),
-                        layout: &pipeline.get_bind_group_layout(0),
-                        entries: &entries,
-                    })
-                });
-                let mut enc = s.device.create_command_encoder(&Default::default());
-                {
-                    let mut pass = enc.begin_compute_pass(&Default::default());
-                    pass.set_pipeline(pipeline);
-                    if let Some(g) = &group {
-                        pass.set_bind_group(0, g, &[]);
-                    }
-                    pass.dispatch_workgroups(x, y, z);
-                }
-                s.queue.submit([enc.finish()])
-            })?;
-            // Bounded: the GPU never has more than this queued from us.
-            s.submitted(index)?;
+            dispatch(s, shader, &bufs, [x, y, z], false)?;
             Ok(Resp::Value(0))
+        }
+        Req::DispatchTimed {
+            shader,
+            bufs,
+            x,
+            y,
+            z,
+        } => {
+            let ns = dispatch(s, shader, &bufs, [x, y, z], true)?.unwrap_or(0);
+            Ok(Resp::Data(ns.to_le_bytes().to_vec()))
         }
         Req::Wait => {
             s.wait_until(None, || true)?;
@@ -765,6 +771,112 @@ fn call(s: &mut Session, req: Req) -> std::result::Result<Resp, String> {
         } => super::draw::dispatch_groups(s, shader, &groups, [x, y, z]),
         Req::Render { json } => super::draw::render(s, &json),
     }
+}
+
+/// Runs a compute shader over `groups` workgroups with `bufs` at
+/// `@group(0) @binding(0..)`. With `timed`, waits for it and answers how
+/// long the pass took on the GPU, in nanoseconds, from timestamps around
+/// it.
+fn dispatch(
+    s: &mut Session,
+    shader: i32,
+    bufs: &[i32],
+    [x, y, z]: [u32; 3],
+    timed: bool,
+) -> std::result::Result<Option<u64>, String> {
+    if bufs.len() > 64 {
+        return Err("at most 64 buffers per dispatch".into());
+    }
+    if timed
+        && !s
+            .device
+            .features()
+            .contains(wgpu::Features::TIMESTAMP_QUERY)
+    {
+        return Err("this GPU has no timestamp-query".into());
+    }
+    let pipeline = match s.object(shader)? {
+        Object::Shader(p) => p,
+        o => return Err(format!("{shader} is {}, not a compute shader", o.kind())),
+    };
+    let mut buffers = Vec::with_capacity(bufs.len());
+    for h in bufs {
+        buffers.push(s.buffer(*h)?.0);
+    }
+    let size = 2 * wgpu::QUERY_SIZE as u64;
+    let (index, staging) = scoped(&s.device, || {
+        let group = (!buffers.is_empty()).then(|| {
+            let entries: Vec<wgpu::BindGroupEntry> = buffers
+                .iter()
+                .enumerate()
+                .map(|(i, b)| wgpu::BindGroupEntry {
+                    binding: i as u32,
+                    resource: b.as_entire_binding(),
+                })
+                .collect();
+            s.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("task"),
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &entries,
+            })
+        });
+        let queries = timed.then(|| {
+            s.device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: Some("timed"),
+                ty: wgpu::QueryType::Timestamp,
+                count: 2,
+            })
+        });
+        let mut enc = s.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: None,
+                timestamp_writes: queries.as_ref().map(|q| wgpu::ComputePassTimestampWrites {
+                    query_set: q,
+                    beginning_of_pass_write_index: Some(0),
+                    end_of_pass_write_index: Some(1),
+                }),
+            });
+            pass.set_pipeline(pipeline);
+            if let Some(g) = &group {
+                pass.set_bind_group(0, g, &[]);
+            }
+            pass.dispatch_workgroups(x, y, z);
+        }
+        let staging = queries.as_ref().map(|q| {
+            let resolve = s.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("timed"),
+                size,
+                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let staging = s.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("timed"),
+                size,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            enc.resolve_query_set(q, 0..2, &resolve, 0);
+            enc.copy_buffer_to_buffer(&resolve, 0, &staging, 0, size);
+            staging
+        });
+        (s.queue.submit([enc.finish()]), staging)
+    })?;
+    // Bounded: the GPU never has more than this queued from us.
+    s.submitted(index)?;
+    let Some(staging) = staging else {
+        return Ok(None);
+    };
+    let bytes = map_read(s, &staging)?;
+    let tick = |i: usize| {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&bytes[i * 8..i * 8 + 8]);
+        u64::from_le_bytes(b)
+    };
+    let ticks = tick(1).saturating_sub(tick(0));
+    Ok(Some(
+        (ticks as f64 * s.queue.get_timestamp_period() as f64) as u64,
+    ))
 }
 
 /// Copies `n` bytes of a buffer out, once the GPU is done with it.
@@ -905,6 +1017,11 @@ impl Client {
                 })
             }
         }
+    }
+
+    /// The worker's process, when it runs in one.
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(|c| c.id())
     }
 
     /// Sends one request and waits for its answer until `deadline` or

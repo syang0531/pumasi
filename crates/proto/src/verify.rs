@@ -321,6 +321,9 @@ pub struct VerifyView {
     /// Accounts whose earnings are held after a failed honeypot, and
     /// until when.
     pub held: Vec<(String, u64)>,
+    /// The runs in `runs` that were GPU honeypots (1.25).
+    #[serde(default, deserialize_with = "crate::wire::trailing")]
+    pub gpu_runs: Vec<JobId>,
 }
 
 /// A node's score once an hour (1.23): `points` are (the hour's start in
@@ -728,6 +731,402 @@ pub fn builtin_shell(seed: u64) -> (Vec<String>, Vec<u8>) {
     )
 }
 
+// ---------------------------------------------------------------------------
+// Built-in GPU honeypots (1.25)
+// ---------------------------------------------------------------------------
+
+/// The image of built-in CUDA honeypots: Python on Debian, pinned by
+/// digest. Any image with `python3` works, since the NVIDIA Container
+/// Toolkit puts the driver's `libcuda.so.1` in every GPU container; the
+/// honeypot drives it through `ctypes` with a PTX kernel, as the agent's
+/// own GPU benchmark does.
+pub const CUDA_HONEYPOT_IMAGE: &str =
+    "python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016";
+
+/// Threads per workgroup (WGSL) and block (CUDA) of GPU honeypots.
+const GPU_GROUP: u32 = 64;
+
+/// The constants of one GPU honeypot kernel, all from its seed. Each
+/// thread `i` computes [`gpu_honeypot_value`]; the program folds the
+/// values in order ([`gpu_honeypot_fold`]) and prints the fold in hex.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuHoneypot {
+    pub a: u32,
+    pub b: u32,
+    pub c: u32,
+    pub d: u32,
+    pub m: u32,
+    pub r1: u32,
+    pub r2: u32,
+    pub rounds: u32,
+    /// Threads: a multiple of [`GPU_GROUP`].
+    pub threads: u32,
+    /// The fold's start and multiplier.
+    pub start: u64,
+    pub mul: u64,
+}
+
+impl GpuHoneypot {
+    pub fn new(seed: u64) -> Self {
+        let mut s = seed;
+        let mut next = || {
+            s = splitmix(s);
+            s
+        };
+        Self {
+            a: next() as u32,
+            b: next() as u32,
+            c: next() as u32,
+            d: next() as u32,
+            m: next() as u32 | 1,
+            r1: (next() % 31 + 1) as u32,
+            r2: (next() % 31 + 1) as u32,
+            rounds: (64 + next() % 192) as u32,
+            threads: (64 + (next() % 193) as u32) * GPU_GROUP,
+            start: next(),
+            mul: next() | 1,
+        }
+    }
+
+    /// What the program prints.
+    pub fn stdout(&self) -> Vec<u8> {
+        let values = (0..self.threads).map(|i| gpu_honeypot_value(self, i));
+        format!("{:016x}\n", gpu_honeypot_fold(self, values)).into_bytes()
+    }
+}
+
+fn honeypot_mix(mut h: u32) -> u32 {
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x7feb_352d);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x846c_a68b);
+    h ^= h >> 16;
+    h
+}
+
+/// Thread `i`'s value: 32-bit multiplies, xors, shifts and rotates, the
+/// operations of the GPU challenge, which every GPU and WebGPU adapter
+/// computes exactly.
+pub fn gpu_honeypot_value(k: &GpuHoneypot, i: u32) -> u32 {
+    let mut a = k.a ^ i;
+    let mut b = k.b ^ i.wrapping_mul(k.m);
+    for r in 0..k.rounds {
+        a = honeypot_mix(a ^ b.rotate_left(k.r1) ^ r.wrapping_mul(0x9e37_79b9) ^ k.c);
+        b = honeypot_mix(b ^ a.rotate_left(k.r2) ^ k.d);
+    }
+    a ^ b
+}
+
+/// The threads' values folded in order into 64 bits.
+pub fn gpu_honeypot_fold(k: &GpuHoneypot, values: impl IntoIterator<Item = u32>) -> u64 {
+    values
+        .into_iter()
+        .fold(k.start, |x, v| (x ^ v as u64).wrapping_mul(k.mul))
+}
+
+/// The WGSL compute shader of a GPU honeypot: one storage buffer of
+/// `threads` values at binding 0.
+pub fn gpu_honeypot_wgsl(k: &GpuHoneypot) -> String {
+    format!(
+        "@group(0) @binding(0) var<storage, read_write> out: array<u32>;
+
+fn mix(v: u32) -> u32 {{
+    var h = v;
+    h = h ^ (h >> 16u);
+    h = h * 0x7feb352du;
+    h = h ^ (h >> 15u);
+    h = h * 0x846ca68bu;
+    h = h ^ (h >> 16u);
+    return h;
+}}
+
+fn rotl(v: u32, n: u32) -> u32 {{
+    return (v << n) | (v >> (32u - n));
+}}
+
+@compute @workgroup_size({GPU_GROUP})
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
+    let i = id.x;
+    if (i >= arrayLength(&out)) {{
+        return;
+    }}
+    var a = {a:#x}u ^ i;
+    var b = {b:#x}u ^ (i * {m:#x}u);
+    for (var r = 0u; r < {rounds}u; r = r + 1u) {{
+        a = mix(a ^ rotl(b, {r1}u) ^ (r * 0x9e3779b9u) ^ {c:#x}u);
+        b = mix(b ^ rotl(a, {r2}u) ^ {d:#x}u);
+    }}
+    out[i] = a ^ b;
+}}
+",
+        a = k.a,
+        b = k.b,
+        c = k.c,
+        d = k.d,
+        m = k.m,
+        r1 = k.r1,
+        r2 = k.r2,
+        rounds = k.rounds,
+    )
+}
+
+/// A built-in WebGPU honeypot (1.25): a WASI command that runs
+/// [`gpu_honeypot_wgsl`] through the `pumasi_webgpu` imports, folds what
+/// it reads back and prints the fold. It exits 2 without a GPU and 3 when
+/// a GPU call fails, printing the host's reason.
+pub fn builtin_webgpu(seed: u64) -> BuiltinWasm {
+    let k = GpuHoneypot::new(seed);
+    let wgsl = gpu_honeypot_wgsl(&k);
+    let escaped: String = wgsl
+        .bytes()
+        .map(|b| match b {
+            b'"' | b'\\' => format!("\\{b:02x}"),
+            0x20..=0x7e => (b as char).to_string(),
+            _ => format!("\\{b:02x}"),
+        })
+        .collect();
+    let len = wgsl.len();
+    assert!(1024 + len < 60_000, "the shader fits below the data");
+    let bytes = k.threads * 4;
+    let groups = k.threads / GPU_GROUP;
+    // Memory: 0..1024 scratch, the shader at 1024, `main` at 60000, the
+    // host's error message at 61000, the values from 65536 (three pages
+    // hold the most threads).
+    let wat = format!(
+        r#"(module
+  (import "pumasi_webgpu" "adapter" (func $adapter (param i32 i32) (result i32)))
+  (import "pumasi_webgpu" "shader" (func $shader (param i32 i32 i32 i32) (result i32)))
+  (import "pumasi_webgpu" "buffer" (func $buffer (param i64) (result i32)))
+  (import "pumasi_webgpu" "read" (func $read (param i32 i64 i32 i32) (result i32)))
+  (import "pumasi_webgpu" "dispatch" (func $dispatch (param i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "pumasi_webgpu" "error" (func $error (param i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_write" (func $w (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+  (memory (export "memory") 3)
+  (data (i32.const 1024) "{escaped}")
+  (data (i32.const 60000) "main")
+  (func $fail (param $code i32)
+    (i32.store (i32.const 0) (i32.const 61000))
+    (i32.store (i32.const 4) (call $error (i32.const 61000) (i32.const 4000)))
+    (drop (call $w (i32.const 2) (i32.const 0) (i32.const 1) (i32.const 8)))
+    (call $exit (local.get $code)))
+  (func (export "_start")
+    (local $sh i32) (local $b i32) (local $p i32) (local $x i64) (local $d i32)
+    (if (i32.lt_s (call $adapter (i32.const 61000) (i32.const 4000)) (i32.const 0))
+      (then (call $fail (i32.const 2))))
+    (local.set $sh (call $shader (i32.const 1024) (i32.const {len}) (i32.const 60000) (i32.const 4)))
+    (if (i32.lt_s (local.get $sh) (i32.const 0)) (then (call $fail (i32.const 3))))
+    (local.set $b (call $buffer (i64.const {bytes})))
+    (if (i32.lt_s (local.get $b) (i32.const 0)) (then (call $fail (i32.const 3))))
+    (i32.store (i32.const 100) (local.get $b))
+    (if (i32.lt_s (call $dispatch (local.get $sh) (i32.const 100) (i32.const 1) (i32.const {groups}) (i32.const 1) (i32.const 1)) (i32.const 0))
+      (then (call $fail (i32.const 3))))
+    (if (i32.lt_s (call $read (local.get $b) (i64.const 0) (i32.const 65536) (i32.const {bytes})) (i32.const 0))
+      (then (call $fail (i32.const 3))))
+    (local.set $x (i64.const {start:#x}))
+    (local.set $p (i32.const 65536))
+    (block $fd (loop $fl
+      (br_if $fd (i32.ge_u (local.get $p) (i32.const {end})))
+      (local.set $x (i64.mul (i64.xor (local.get $x) (i64.load32_u (local.get $p))) (i64.const {mul:#x})))
+      (local.set $p (i32.add (local.get $p) (i32.const 4)))
+      (br $fl)))
+    (block $hd (loop $hl
+      (br_if $hd (i32.ge_u (local.get $d) (i32.const 16)))
+      (local.set $p (i32.wrap_i64 (i64.and
+        (i64.shr_u (local.get $x)
+          (i64.extend_i32_u (i32.sub (i32.const 60) (i32.shl (local.get $d) (i32.const 2)))))
+        (i64.const 15))))
+      (i32.store8 (i32.add (i32.const 256) (local.get $d))
+        (i32.add (local.get $p)
+          (select (i32.const 48) (i32.const 87) (i32.lt_u (local.get $p) (i32.const 10)))))
+      (local.set $d (i32.add (local.get $d) (i32.const 1)))
+      (br $hl)))
+    (i32.store8 (i32.const 272) (i32.const 10))
+    (i32.store (i32.const 0) (i32.const 256))
+    (i32.store (i32.const 4) (i32.const 17))
+    (drop (call $w (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))
+"#,
+        start = k.start,
+        mul = k.mul,
+        end = 65536 + bytes,
+    );
+    BuiltinWasm {
+        wat,
+        stdout: k.stdout(),
+    }
+}
+
+/// One 32-bit operation of a GPU honeypot round, on named registers
+/// (`a`, `b`, and `t` and `u` as temporaries).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Op {
+    Xor(&'static str, &'static str, &'static str),
+    XorK(&'static str, &'static str, u32),
+    Shr(&'static str, &'static str, u32),
+    Shl(&'static str, &'static str, u32),
+    Or(&'static str, &'static str, &'static str),
+    MulK(&'static str, &'static str, u32),
+}
+
+fn mix_ops(ops: &mut Vec<Op>, h: &'static str) {
+    ops.extend([
+        Op::Shr("t", h, 16),
+        Op::Xor(h, h, "t"),
+        Op::MulK(h, h, 0x7feb_352d),
+        Op::Shr("t", h, 15),
+        Op::Xor(h, h, "t"),
+        Op::MulK(h, h, 0x846c_a68b),
+        Op::Shr("t", h, 16),
+        Op::Xor(h, h, "t"),
+    ]);
+}
+
+/// One round of [`gpu_honeypot_value`], with `t` holding
+/// `r * 0x9e3779b9` on entry.
+fn round_ops(k: &GpuHoneypot) -> Vec<Op> {
+    let mut ops = vec![
+        Op::Xor("a", "a", "t"),
+        Op::Shl("u", "b", k.r1),
+        Op::Shr("t", "b", 32 - k.r1),
+        Op::Or("u", "u", "t"),
+        Op::Xor("a", "a", "u"),
+        Op::XorK("a", "a", k.c),
+    ];
+    mix_ops(&mut ops, "a");
+    ops.extend([
+        Op::Shl("u", "a", k.r2),
+        Op::Shr("t", "a", 32 - k.r2),
+        Op::Or("u", "u", "t"),
+        Op::Xor("b", "b", "u"),
+        Op::XorK("b", "b", k.d),
+    ]);
+    mix_ops(&mut ops, "b");
+    ops
+}
+
+fn ptx_reg(name: &str) -> &'static str {
+    match name {
+        "a" => "%ha",
+        "b" => "%hb",
+        "t" => "%ht",
+        _ => "%hu",
+    }
+}
+
+/// The PTX of a GPU honeypot kernel: `pumasi_honeypot(out, n)` writes
+/// thread `i`'s value to `out[i]` for `i < n`. Target `sm_50`, like the
+/// agent's benchmark: the driver compiles it for the GPU it has.
+pub fn gpu_honeypot_ptx(k: &GpuHoneypot) -> String {
+    use std::fmt::Write as _;
+    let mut p = String::from(".version 6.0\n.target sm_50\n.address_size 64\n\n");
+    let _ = writeln!(
+        p,
+        ".visible .entry pumasi_honeypot(.param .u64 out_ptr, .param .u32 n)
+{{
+  .reg .pred %p<3>;
+  .reg .b32 %ha, %hb, %ht, %hu, %hr;
+  .reg .b32 %r<8>;
+  .reg .b64 %rd<4>;
+  ld.param.u64 %rd1, [out_ptr];
+  ld.param.u32 %r1, [n];
+  mov.u32 %r2, %ctaid.x;
+  mov.u32 %r3, %ntid.x;
+  mov.u32 %r4, %tid.x;
+  mad.lo.u32 %r5, %r2, %r3, %r4;
+  setp.ge.u32 %p1, %r5, %r1;
+  @%p1 bra HONEYPOT_END;
+  xor.b32 %ha, %r5, {a};
+  mul.lo.u32 %hb, %r5, {m};
+  xor.b32 %hb, %hb, {b};
+  mov.u32 %hr, 0;
+HONEYPOT_ROUND:
+  mul.lo.u32 %ht, %hr, 2654435769;",
+        a = k.a,
+        b = k.b,
+        m = k.m,
+    );
+    for op in round_ops(k) {
+        let r = ptx_reg;
+        let line = match op {
+            Op::Xor(d, a, b) => format!("xor.b32 {}, {}, {};", r(d), r(a), r(b)),
+            Op::XorK(d, a, c) => format!("xor.b32 {}, {}, {c};", r(d), r(a)),
+            Op::Shr(d, a, c) => format!("shr.u32 {}, {}, {c};", r(d), r(a)),
+            Op::Shl(d, a, c) => format!("shl.b32 {}, {}, {c};", r(d), r(a)),
+            Op::Or(d, a, b) => format!("or.b32 {}, {}, {};", r(d), r(a), r(b)),
+            Op::MulK(d, a, c) => format!("mul.lo.u32 {}, {}, {c};", r(d), r(a)),
+        };
+        let _ = writeln!(p, "  {line}");
+    }
+    let _ = writeln!(
+        p,
+        "  add.u32 %hr, %hr, 1;
+  setp.lt.u32 %p2, %hr, {rounds};
+  @%p2 bra HONEYPOT_ROUND;
+  xor.b32 %ha, %ha, %hb;
+  cvta.to.global.u64 %rd1, %rd1;
+  mul.wide.u32 %rd2, %r5, 4;
+  add.u64 %rd3, %rd1, %rd2;
+  st.global.u32 [%rd3], %ha;
+HONEYPOT_END:
+  ret;
+}}",
+        rounds = k.rounds,
+    );
+    p
+}
+
+/// A built-in CUDA honeypot (1.25): a `python3 -c` command for
+/// [`CUDA_HONEYPOT_IMAGE`] (or any image with Python) that loads the
+/// driver's `libcuda.so.1`, runs [`gpu_honeypot_ptx`] on the container's
+/// GPU and prints the fold of what it computed.
+pub fn builtin_cuda(seed: u64) -> (Vec<String>, Vec<u8>) {
+    let k = GpuHoneypot::new(seed);
+    let ptx = gpu_honeypot_ptx(&k);
+    let script = format!(
+        r#"import ctypes as C, sys
+P = r'''{ptx}'''
+L = None
+for n in ("libcuda.so.1", "libcuda.so", "/usr/lib/wsl/lib/libcuda.so.1", "/usr/lib/x86_64-linux-gnu/libcuda.so.1", "/usr/lib/aarch64-linux-gnu/libcuda.so.1"):
+    try:
+        L = C.CDLL(n)
+        break
+    except OSError:
+        pass
+if L is None:
+    sys.exit("no CUDA driver in the container")
+def k(r, what):
+    if r:
+        sys.exit("%s failed (CUDA error %d)" % (what, r))
+N = {threads}
+k(L.cuInit(0), "cuInit")
+d = C.c_int()
+k(L.cuDeviceGet(C.byref(d), 0), "cuDeviceGet")
+x = C.c_void_p()
+k(L.cuCtxCreate_v2(C.byref(x), 0, d), "cuCtxCreate")
+m = C.c_void_p()
+k(L.cuModuleLoadData(C.byref(m), C.c_char_p(P.encode())), "cuModuleLoadData")
+f = C.c_void_p()
+k(L.cuModuleGetFunction(C.byref(f), m, b"pumasi_honeypot"), "cuModuleGetFunction")
+p = C.c_uint64()
+k(L.cuMemAlloc_v2(C.byref(p), C.c_size_t(N * 4)), "cuMemAlloc")
+n = C.c_uint32(N)
+a = (C.c_void_p * 2)(C.addressof(p), C.addressof(n))
+k(L.cuLaunchKernel(f, C.c_uint(N // {GPU_GROUP}), C.c_uint(1), C.c_uint(1), C.c_uint({GPU_GROUP}), C.c_uint(1), C.c_uint(1), C.c_uint(0), None, a, None), "cuLaunchKernel")
+k(L.cuCtxSynchronize(), "cuCtxSynchronize")
+o = (C.c_uint32 * N)()
+k(L.cuMemcpyDtoH_v2(o, p, C.c_size_t(N * 4)), "cuMemcpyDtoH")
+h = {start}
+for v in o:
+    h = ((h ^ v) * {mul}) & 0xFFFFFFFFFFFFFFFF
+print("%016x" % h)
+"#,
+        threads = k.threads,
+        start = k.start,
+        mul = k.mul,
+    );
+    (vec!["python3".into(), "-c".into(), script], k.stdout())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -820,6 +1219,219 @@ mod tests {
         assert_ne!(a, memory_kernel(1, 1 << 16, 4));
         assert!(memory_passes(10_000, 64 << 20, 400) >= 1);
         assert_eq!(memory_traffic(1 << 20, 1), (1 << 16) * 8 * 5);
+    }
+
+    /// Runs a GPU honeypot's PTX for thread `tid` the way the GPU does:
+    /// a small interpreter for the instructions it uses, so the text
+    /// itself (not only what it was made from) computes the value.
+    fn run_ptx(ptx: &str, tid: u32, n: u32) -> Option<u32> {
+        use std::collections::HashMap;
+        let body: Vec<&str> = ptx
+            .lines()
+            .map(str::trim)
+            .skip_while(|l| !l.starts_with("ld.param.u64"))
+            .take_while(|l| *l != "}")
+            .collect();
+        let labels: HashMap<&str, usize> = body
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| l.strip_suffix(':').map(|n| (n, i)))
+            .collect();
+        let mut regs: HashMap<String, u64> = HashMap::new();
+        let mut preds: HashMap<String, bool> = HashMap::new();
+        regs.insert("%ctaid.x".into(), (tid / 64) as u64);
+        regs.insert("%ntid.x".into(), 64);
+        regs.insert("%tid.x".into(), (tid % 64) as u64);
+        let mut stored = None;
+        let mut pc = 0;
+        let mut steps = 0u64;
+        while pc < body.len() {
+            steps += 1;
+            assert!(steps < 1_000_000, "runaway PTX");
+            let line = body[pc].trim_end_matches(';');
+            pc += 1;
+            if line.ends_with(':') {
+                continue;
+            }
+            let (guard, line) = match line.strip_prefix('@') {
+                Some(rest) => {
+                    let (p, rest) = rest.split_once(' ').unwrap();
+                    (Some(p.to_string()), rest)
+                }
+                None => (None, line),
+            };
+            if let Some(p) = guard
+                && !preds[&p]
+            {
+                continue;
+            }
+            let (op, args) = line.split_once(' ').unwrap_or((line, ""));
+            let args: Vec<&str> = args.split(',').map(str::trim).collect();
+            let val = |a: &str, regs: &HashMap<String, u64>| -> u64 {
+                match regs.get(a) {
+                    Some(v) => *v,
+                    None => a.parse::<u64>().unwrap_or_else(|_| panic!("operand {a}")),
+                }
+            };
+            let v32 = |a: &str, regs: &HashMap<String, u64>| val(a, regs) as u32;
+            match op {
+                "ld.param.u64" => {
+                    regs.insert(args[0].into(), 0x1000);
+                }
+                "ld.param.u32" => {
+                    regs.insert(args[0].into(), n as u64);
+                }
+                "mov.u32" => {
+                    let v = v32(args[1], &regs);
+                    regs.insert(args[0].into(), v as u64);
+                }
+                "mad.lo.u32" => {
+                    let v = v32(args[1], &regs)
+                        .wrapping_mul(v32(args[2], &regs))
+                        .wrapping_add(v32(args[3], &regs));
+                    regs.insert(args[0].into(), v as u64);
+                }
+                "setp.ge.u32" | "setp.lt.u32" => {
+                    let (a, b) = (v32(args[1], &regs), v32(args[2], &regs));
+                    let t = if op == "setp.ge.u32" { a >= b } else { a < b };
+                    preds.insert(args[0].into(), t);
+                }
+                "bra" => pc = labels[args[0]],
+                "xor.b32" | "or.b32" | "shl.b32" | "shr.u32" | "mul.lo.u32" | "add.u32" => {
+                    let (a, b) = (v32(args[1], &regs), v32(args[2], &regs));
+                    let v = match op {
+                        "xor.b32" => a ^ b,
+                        "or.b32" => a | b,
+                        "shl.b32" => a << b,
+                        "shr.u32" => a >> b,
+                        "mul.lo.u32" => a.wrapping_mul(b),
+                        _ => a.wrapping_add(b),
+                    };
+                    regs.insert(args[0].into(), v as u64);
+                }
+                "cvta.to.global.u64" => {
+                    let v = val(args[1], &regs);
+                    regs.insert(args[0].into(), v);
+                }
+                "mul.wide.u32" => {
+                    let v = v32(args[1], &regs) as u64 * v32(args[2], &regs) as u64;
+                    regs.insert(args[0].into(), v);
+                }
+                "add.u64" => {
+                    let v = val(args[1], &regs) + val(args[2], &regs);
+                    regs.insert(args[0].into(), v);
+                }
+                "st.global.u32" => {
+                    let addr = val(args[0].trim_matches(|c| c == '[' || c == ']'), &regs);
+                    assert_eq!(addr, 0x1000 + 4 * tid as u64, "stored at out[tid]");
+                    stored = Some(v32(args[1], &regs));
+                }
+                "ret" => break,
+                other => panic!("the test interpreter does not know {other}"),
+            }
+        }
+        stored
+    }
+
+    #[test]
+    fn gpu_honeypot_kernels_compute_the_known_answer() {
+        for seed in [1u64, 0xdead_beef, rand::random()] {
+            let k = GpuHoneypot::new(seed);
+            assert_eq!(k.threads % GPU_GROUP, 0);
+            assert!((1..32).contains(&k.r1) && (1..32).contains(&k.r2));
+            let ptx = gpu_honeypot_ptx(&k);
+            for tid in [0, 1, 63, 64, k.threads - 1] {
+                assert_eq!(
+                    run_ptx(&ptx, tid, k.threads),
+                    Some(gpu_honeypot_value(&k, tid)),
+                    "seed {seed:x} thread {tid}"
+                );
+            }
+            // Threads past the end store nothing.
+            assert_eq!(run_ptx(&ptx, k.threads, k.threads), None);
+            // The ops of the rounds, run on the CPU, are the reference's.
+            let i = 77u32;
+            let mut regs = std::collections::HashMap::from([
+                ("a", k.a ^ i),
+                ("b", k.b ^ i.wrapping_mul(k.m)),
+                ("t", 0u32),
+                ("u", 0u32),
+            ]);
+            for r in 0..k.rounds {
+                regs.insert("t", r.wrapping_mul(0x9e37_79b9));
+                for op in round_ops(&k) {
+                    let (d, v) = match op {
+                        Op::Xor(d, a, b) => (d, regs[a] ^ regs[b]),
+                        Op::XorK(d, a, c) => (d, regs[a] ^ c),
+                        Op::Shr(d, a, c) => (d, regs[a] >> c),
+                        Op::Shl(d, a, c) => (d, regs[a] << c),
+                        Op::Or(d, a, b) => (d, regs[a] | regs[b]),
+                        Op::MulK(d, a, c) => (d, regs[a].wrapping_mul(c)),
+                    };
+                    regs.insert(d, v);
+                }
+            }
+            assert_eq!(regs["a"] ^ regs["b"], gpu_honeypot_value(&k, i));
+        }
+    }
+
+    #[test]
+    fn gpu_honeypots_differ_and_fit() {
+        let a = builtin_webgpu(1);
+        let b = builtin_webgpu(2);
+        assert_ne!(a.wat, b.wat);
+        assert_ne!(a.stdout, b.stdout);
+        assert_eq!(a.stdout.len(), 17);
+        let (cmd, out) = builtin_cuda(3);
+        assert_eq!(cmd[..2], ["python3", "-c"]);
+        assert!(cmd[2].contains("pumasi_honeypot"));
+        assert_eq!(out, GpuHoneypot::new(3).stdout());
+        assert!(CUDA_HONEYPOT_IMAGE.contains("@sha256:"));
+        // The largest kernel's values fit the module's three pages.
+        let biggest = (0..2000u64)
+            .map(|s| GpuHoneypot::new(s).threads)
+            .max()
+            .unwrap();
+        assert!(65536 + biggest * 4 <= 3 * 65536, "{biggest}");
+        // The fold is the program's: start, xor, multiply, in order.
+        let k = GpuHoneypot::new(9);
+        assert_eq!(
+            gpu_honeypot_fold(&k, [1, 2]),
+            ((k.start ^ 1).wrapping_mul(k.mul) ^ 2).wrapping_mul(k.mul)
+        );
+    }
+
+    /// The CUDA honeypot's Python, run against a stand-in for the driver
+    /// that computes the kernel on the CPU: what it prints is the known
+    /// answer. Skipped where there is no `python3`.
+    #[test]
+    fn the_cuda_honeypot_script_folds_and_prints_the_answer() {
+        let (cmd, out) = builtin_cuda(11);
+        let k = GpuHoneypot::new(11);
+        let values: Vec<String> = (0..k.threads)
+            .map(|i| gpu_honeypot_value(&k, i).to_string())
+            .collect();
+        // A ctypes CDLL stand-in: every call succeeds, and the copy back
+        // fills the array with the reference values.
+        let shim = format!(
+            "import ctypes, sys\nV = [{}]\nclass F:\n    def __init__(self, name): self.name = name\n    def __call__(self, *a):\n        if self.name == 'cuMemcpyDtoH_v2':\n            for i, v in enumerate(V): a[0][i] = v\n        return 0\nclass L:\n    def __init__(self, *a): pass\n    def __getattr__(self, name): return F(name)\nctypes.CDLL = L\nexec(sys.argv[1])\n",
+            values.join(",")
+        );
+        let run = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(&shim)
+            .arg(&cmd[2])
+            .output();
+        let Ok(run) = run else {
+            eprintln!("skipped: no python3");
+            return;
+        };
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(run.stdout, out);
     }
 
     #[test]

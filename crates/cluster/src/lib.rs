@@ -12,6 +12,7 @@ mod datasets;
 pub mod energy;
 pub mod files;
 pub mod gpu;
+mod gpuhealth;
 pub mod ha;
 pub mod latest;
 mod ledger;

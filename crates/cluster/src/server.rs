@@ -1421,6 +1421,9 @@ async fn agent_session(shared: Arc<Shared>, conn: Connection) -> Result<()> {
                         if let Some(e) = t.energy {
                             st.note_energy(&node_id, generation, report.task, e);
                         }
+                        if let Some(g) = t.gpu {
+                            st.note_gpu(&node_id, generation, report.task, g);
+                        }
                     }
                     // A stored output must be complete in the store and be
                     // what the report says before the result counts.
@@ -1563,6 +1566,14 @@ async fn agent_session(shared: Arc<Shared>, conn: Connection) -> Result<()> {
                 Ok(Some(FromAgent::Fans(f))) => {
                     let mut st = inner.state();
                     st.on_fans(&node_id, generation, f);
+                }
+                Ok(Some(FromAgent::GpuHealth(events))) => {
+                    let mut st = inner.state();
+                    let cordoned = st.gpu_health.cordons.len();
+                    st.on_gpu_health(&node_id, generation, events);
+                    if st.gpu_health.cordons.len() != cordoned {
+                        st.schedule();
+                    }
                 }
                 Ok(Some(FromAgent::GpuSharing(x))) => {
                     let mut st = inner.state();
@@ -3519,6 +3530,28 @@ fn handle_admin(inner: &Inner, caller: &Caller, op: AdminOp) -> AdminResponse {
             let mut st = inner.state();
             st.release_held(&account)?;
             Ok(AdminResponse::Verify(Box::new(st.verify_view())))
+        }
+        AdminOp::HoneypotSend {
+            node,
+            executor,
+            gpu,
+        } => {
+            let mut st = inner.state();
+            st.send_honeypot_now(&node, executor, gpu)?;
+            st.schedule();
+            Ok(AdminResponse::Verify(Box::new(st.verify_view())))
+        }
+        AdminOp::GpuHealth => Ok(AdminResponse::GpuHealth(Box::new(
+            inner.state().gpu_health_view(),
+        ))),
+        AdminOp::GpuCordon { node, gpu, cordon } => {
+            let mut st = inner.state();
+            let by = caller.name().to_string();
+            st.set_gpu_cordon(&node, gpu, cordon, &by)?;
+            if !cordon {
+                st.schedule();
+            }
+            Ok(AdminResponse::GpuHealth(Box::new(st.gpu_health_view())))
         }
         AdminOp::WakeNode { node } => Ok(AdminResponse::Applied(inner.state().wake_node(&node)?)),
         AdminOp::CheckJob { sub, upload_bytes } => {

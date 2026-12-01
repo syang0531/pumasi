@@ -25,6 +25,9 @@ pub struct WebGpuTask {
     pub gpu: Arc<WebGpu>,
     /// Adapter indices, in the order the module numbers them (`select`).
     pub adapters: Vec<u32>,
+    /// Where its worker processes go, for what it does on the GPUs
+    /// (1.25).
+    pub pids: crate::gpu::per_task::GpuPids,
 }
 
 impl WebGpuTask {
@@ -33,6 +36,7 @@ impl WebGpuTask {
         Self {
             gpu,
             adapters: vec![adapter],
+            pids: Default::default(),
         }
     }
 
@@ -210,6 +214,9 @@ impl GpuState {
                 Ok(c) => c,
                 Err(e) => return Err(Stop::Fail(self.die(d, format!("{e:#}")))),
             };
+            if let Some(pid) = client.pid() {
+                task.pids.add(pid);
+            }
             let open = Req::Open {
                 key,
                 limit_bytes,
@@ -544,6 +551,52 @@ pub fn add_to_linker<T: 'static>(
                 )?)?;
                 st.dispatches += 1;
                 Ok(v)
+            })
+        },
+    )?;
+    // 1.25: a dispatch timed on the GPU (`timestamp-query`).
+    linker.func_wrap(
+        m,
+        "dispatch_timed",
+        move |mut c: Caller<'_, T>,
+              shader: i32,
+              bufs: i32,
+              n: i32,
+              x: i32,
+              y: i32,
+              z: i32|
+              -> wasmtime::Result<i64> {
+            let mut ns = 0u64;
+            let r = with_state(&mut c, get, |data, st| {
+                let count = to_len(n)?;
+                if count > 64 {
+                    return Err("at most 64 buffers per dispatch".into());
+                }
+                let bufs = ints(data, bufs, count)?;
+                let (x, y, z) = (dim(x)?, dim(y)?, dim(z)?);
+                let d = st.device_of(shader)?;
+                let r = st.timed_to(
+                    d,
+                    Req::DispatchTimed {
+                        shader,
+                        bufs,
+                        x,
+                        y,
+                        z,
+                    },
+                )?;
+                let Resp::Data(b) = r else {
+                    return Err(ODD.into());
+                };
+                let b: [u8; 8] = b.as_slice().try_into().map_err(|_| Stop::from(ODD))?;
+                ns = u64::from_le_bytes(b);
+                st.dispatches += 1;
+                Ok(0)
+            })?;
+            Ok(if r < 0 {
+                r as i64
+            } else {
+                ns.min(i64::MAX as u64) as i64
             })
         },
     )?;

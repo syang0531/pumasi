@@ -60,6 +60,116 @@ pub enum GpuCmd {
         #[arg(long)]
         json: bool,
     },
+    /// The cluster's GPUs' health (1.25): cordoned GPUs and the latest
+    /// events (Xid and ECC errors, throttling, PCIe replays) the nodes'
+    /// NVIDIA GPUs reported. A GPU with 3 hardware errors in a day is
+    /// cordoned: no new runs go to it until it is cleared.
+    Health {
+        #[arg(long, value_enum, default_value = "table")]
+        output: crate::manage::Output,
+        #[command(flatten)]
+        admin: crate::AdminArgs,
+    },
+    /// Cordon a node's GPU by hand: no new runs go to it (runs on it go
+    /// on).
+    Cordon {
+        /// The node: its name or an id prefix.
+        node: String,
+        /// The GPU's index on the node.
+        gpu: u32,
+        #[command(flatten)]
+        admin: crate::AdminArgs,
+    },
+    /// Clear a cordoned GPU (and forget its errors), once it is fixed or
+    /// replaced.
+    Uncordon {
+        node: String,
+        gpu: u32,
+        #[command(flatten)]
+        admin: crate::AdminArgs,
+    },
+}
+
+async fn health_call(
+    home: &std::path::Path,
+    admin: &crate::AdminArgs,
+    op: pumasi_proto::msg::AdminOp,
+) -> Result<pumasi_proto::gpuwatch::GpuHealthView> {
+    use pumasi_proto::msg::AdminResponse;
+    let client = crate::connect_admin(home, admin).await?;
+    let r = client.call(op).await;
+    client.close().await;
+    match r? {
+        AdminResponse::GpuHealth(v) => Ok(*v),
+        AdminResponse::Error(e) => anyhow::bail!("{e}"),
+        _ => anyhow::bail!("unexpected response (is the control plane older than 1.25?)"),
+    }
+}
+
+async fn cordon(
+    home: &std::path::Path,
+    admin: &crate::AdminArgs,
+    node: String,
+    gpu: u32,
+    cordon: bool,
+) -> Result<i32> {
+    let v = health_call(
+        home,
+        admin,
+        pumasi_proto::msg::AdminOp::GpuCordon {
+            node: node.clone(),
+            gpu,
+            cordon,
+        },
+    )
+    .await?;
+    if cordon {
+        println!("GPU {gpu} of {node} cordoned: no new runs go to it");
+    } else {
+        println!("GPU {gpu} of {node} cleared");
+    }
+    let left = v.cordons.len();
+    if left > 0 {
+        println!("{left} GPU(s) cordoned in the cluster (`pumasi gpu health`)");
+    }
+    Ok(0)
+}
+
+fn print_health(v: &pumasi_proto::gpuwatch::GpuHealthView) {
+    use crate::monitor::local_time;
+    if v.cordons.is_empty() {
+        println!("no cordoned GPUs");
+    } else {
+        println!(
+            "{:<16} {:>3}  {:<24} {:<17} {:<10} REASON",
+            "NODE", "GPU", "NAME", "SINCE", "BY"
+        );
+        for c in &v.cordons {
+            println!(
+                "{:<16} {:>3}  {:<24} {:<17} {:<10} {}",
+                crate::truncate(&c.node_name, 16),
+                c.gpu,
+                crate::truncate(&c.gpu_name, 24),
+                local_time(c.since_unix, true),
+                crate::truncate(&c.by, 10),
+                c.reason
+            );
+        }
+    }
+    if v.events.is_empty() {
+        println!("\nno GPU events (NVIDIA GPUs report them)");
+        return;
+    }
+    println!("\n{:<17} {:<16} {:>3}  EVENT", "WHEN", "NODE", "GPU");
+    for e in &v.events {
+        println!(
+            "{:<17} {:<16} {:>3}  {}",
+            local_time(e.event.unix, true),
+            crate::truncate(&e.node_name, 16),
+            e.event.gpu,
+            e.event.kind.describe()
+        );
+    }
 }
 
 pub async fn run(home: &std::path::Path, cmd: GpuCmd) -> Result<i32> {
@@ -118,6 +228,16 @@ pub async fn run(home: &std::path::Path, cmd: GpuCmd) -> Result<i32> {
             no_bench,
             json,
         } => webgpu(software, !no_bench, json).await,
+        GpuCmd::Health { output, admin } => {
+            let v = health_call(home, &admin, pumasi_proto::msg::AdminOp::GpuHealth).await?;
+            match output {
+                crate::manage::Output::Json => println!("{}", serde_json::to_string_pretty(&v)?),
+                crate::manage::Output::Table => print_health(&v),
+            }
+            Ok(0)
+        }
+        GpuCmd::Cordon { node, gpu, admin } => cordon(home, &admin, node, gpu, true).await,
+        GpuCmd::Uncordon { node, gpu, admin } => cordon(home, &admin, node, gpu, false).await,
     }
 }
 

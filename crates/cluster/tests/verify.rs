@@ -478,3 +478,181 @@ async fn an_account_honeypot_is_confirmed_then_sent_to_providers() {
     p.kill().await;
     cluster.shutdown().await.unwrap();
 }
+
+/// The WebGPU worker process of the GPU tests: this binary, running only
+/// this test.
+#[test]
+fn webgpu_worker_entry() {
+    pumasi_agent::webgpu::worker::test_entry();
+}
+
+/// An agent offering its WebGPU adapters (a software rasterizer where the
+/// machine has no GPU), or `None` without any (unless
+/// `PUMASI_TEST_WEBGPU=require`, which makes that a failure).
+async fn gpu_agent(name: &str, dir: PathBuf, corrupt: bool) -> Option<Agent> {
+    let mut config = AgentConfig {
+        data_dir: dir,
+        name: name.into(),
+        slots: Some(1),
+        net: NetMode::Local,
+        relays: Vec::new(),
+        bind: Some("127.0.0.1:0".parse().unwrap()),
+        docker: None,
+        microvm: None,
+        upgrade: None,
+        corrupt_results: corrupt,
+        store_cache_bytes: None,
+        gpus: true,
+        fake_gpus: None,
+        webgpu: None,
+        gpu_graphics: None,
+        docker_wsl_libs: None,
+        gpu_mps: false,
+        power: Default::default(),
+        max_cpu_percent: None,
+        availability: None,
+        bench: None,
+    };
+    config.webgpu = Some(pumasi_agent::webgpu::Options {
+        software: true,
+        bench: false,
+        worker: pumasi_agent::webgpu::Worker::test_binary("webgpu_worker_entry"),
+    });
+    let a = Agent::new(config).await.unwrap();
+    if a.webgpu().profile.adapters.is_empty() {
+        assert!(
+            std::env::var("PUMASI_TEST_WEBGPU").as_deref() != Ok("require"),
+            "no WebGPU adapter: {:?}",
+            a.webgpu().profile.notes
+        );
+        eprintln!("skipped: no WebGPU adapter here");
+        return None;
+    }
+    Some(a)
+}
+
+/// A WebGPU job: the built-in GPU honeypot's own module, as any GPU job.
+fn webgpu_job(n: usize) -> JobSubmission {
+    let mut sub = echo(n);
+    sub.name = "shade".into();
+    sub.module = wat::parse_str(pumasi_proto::verify::builtin_webgpu(42).wat).unwrap();
+    sub.gpu = Some(pumasi_proto::gpu::GpuRequest {
+        count: 1,
+        vendor: None,
+        min_vram_mib: 0,
+    });
+    sub.limits.timeout_ms = 120_000;
+    sub.deterministic = false;
+    sub
+}
+
+/// The 1.25 gate: a provider that fakes WebGPU results fails a built-in
+/// GPU honeypot (WGSL on its adapter, here a software rasterizer); an
+/// honest one passes, also one an admin sends by hand.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_provider_that_fakes_gpu_results_fails_gpu_honeypots() {
+    init_tracing();
+    let Some(honest_agent) = gpu_agent("honest", tempdir("h"), false).await else {
+        return;
+    };
+    let cheat_agent = gpu_agent("cheat", tempdir("m"), true).await.unwrap();
+    let cluster = start_cluster(tempdir("c")).await.unwrap();
+    let client = admin(&cluster).await;
+    client.call(AdminOp::SetPolicy(policy(1))).await.unwrap();
+    client
+        .call(AdminOp::Deposit {
+            account: "owner".into(),
+            amount: 1_000_000_000_000,
+            memo: "test".into(),
+        })
+        .await
+        .unwrap();
+    verify(&client, AdminOp::SetVerifyPolicy(honeypots(1000))).await;
+    let h = spawn_join(honest_agent, invite(&cluster, "alice"));
+    let m = spawn_join(cheat_agent, invite(&cluster, "mallory"));
+    wait_online(&cluster, 2).await;
+    let (honest, cheat) = (node_id(&cluster, "honest"), node_id(&cluster, "cheat"));
+    wait_for("both nodes' adapters", || {
+        cluster
+            .status()
+            .nodes
+            .iter()
+            .filter(|n| !n.webgpu.is_empty())
+            .count()
+            == 2
+    })
+    .await;
+
+    let (_, view) = run(&client, webgpu_job(4)).await;
+    assert_eq!(view.summary.state, JobState::Succeeded, "{view:#?}");
+    wait_for("both nodes' GPU honeypots", || {
+        let v = cluster.verify_view();
+        let ended = |node: &str, r: HoneypotResult| {
+            v.runs.iter().any(|x| {
+                x.node == node && x.result.as_ref() == Some(&r) && v.gpu_runs.contains(&x.job)
+            })
+        };
+        ended(&honest, HoneypotResult::Passed) && ended(&cheat, HoneypotResult::Failed)
+    })
+    .await;
+    let v = cluster.verify_view();
+    assert!(v.runs.iter().all(|r| r.executor == Executor::Wasm));
+    let score = |id: &str| v.scores.iter().find(|s| s.node == id).unwrap().clone();
+    let cs = score(&cheat);
+    assert!(cs.honeypots_failed >= 1 && cs.strikes >= 1, "{cs:?}");
+    assert!(v.held.iter().any(|(a, _)| a == "mallory"));
+    assert!(!v.held.iter().any(|(a, _)| a == "alice"));
+
+    // An admin sends one by hand (owner machines too): it passes.
+    verify(&client, AdminOp::SetVerifyPolicy(honeypots(0))).await;
+    wait_for("no honeypot in flight on the honest node", || {
+        !cluster
+            .verify_view()
+            .runs
+            .iter()
+            .any(|r| r.node == honest && r.result.is_none())
+    })
+    .await;
+    let before = cluster.verify_view().runs.len();
+    let v = verify(
+        &client,
+        AdminOp::HoneypotSend {
+            node: "honest".into(),
+            executor: Executor::Wasm,
+            gpu: true,
+        },
+    )
+    .await;
+    let sent = v
+        .runs
+        .iter()
+        .find(|r| r.node == honest && r.result.is_none())
+        .map(|r| r.job)
+        .expect("the honeypot sent");
+    assert!(v.gpu_runs.contains(&sent));
+    assert!(v.runs.len() > before);
+    // Not a CUDA one on a node without NVIDIA GPUs under Docker.
+    assert!(
+        client
+            .call(AdminOp::HoneypotSend {
+                node: "cheat".into(),
+                executor: Executor::Microvm,
+                gpu: true,
+            })
+            .await
+            .is_err()
+    );
+    wait_for("the hand-sent honeypot passed", || {
+        cluster
+            .verify_view()
+            .runs
+            .iter()
+            .any(|r| r.job == sent && r.result == Some(HoneypotResult::Passed))
+    })
+    .await;
+
+    client.close().await;
+    h.kill().await;
+    m.kill().await;
+    cluster.shutdown().await.unwrap();
+}

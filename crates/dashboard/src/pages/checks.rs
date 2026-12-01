@@ -148,7 +148,8 @@ pub async fn page(ctx: Ctx, Query(q): Query<ChecksQuery>) -> Response {
                     tr {
                         td { (fmt::time(r.sent_unix)) }
                         td { (r.node_name) }
-                        td { @match r.honeypot { Some(id) => { "#" (id) } None => { (l.t("built-in", "기본")) " " span class="dim" { (format!("{:?}", r.executor).to_lowercase()) } } } }
+                        td { @match r.honeypot { Some(id) => { "#" (id) } None => { (l.t("built-in", "기본")) " " span class="dim" { (format!("{:?}", r.executor).to_lowercase()) }
+                            @if v.gpu_runs.contains(&r.job) { " " span class="chip" data-gpu-honeypot { "GPU" } } } } }
                         td { @match &r.result {
                             None => { span class="dim" { (l.t("running", "실행 중")) } }
                             Some(HoneypotResult::Passed) => { span class="ok" { (l.t("passed", "통과")) } }
@@ -170,6 +171,22 @@ pub async fn page(ctx: Ctx, Query(q): Query<ChecksQuery>) -> Response {
                         label { (l.t("Task (empty: every succeeded task, up to 16)", "태스크 (비우면 성공한 태스크 모두, 최대 16개)")) " " input name="task" type="number" min="0" size="5"; }
                         p class="dim" { (l.t("The tasks must not use the file store. A job's page has the same button.", "태스크가 파일 저장소를 쓰면 안 됩니다. 작업 화면에도 같은 버튼이 있습니다.")) }
                         button { (l.t("Make honeypots", "함정 작업 만들기")) }
+                    }
+                }
+            }
+            @if admin {
+                section {
+                    h2 { (l.t("Send a honeypot now", "지금 함정 작업 보내기")) }
+                    form #honeypot-send class="stack" hx-post="/checks/send" hx-target="#flash" {
+                        label { (l.t("Node (name or id)", "노드 (이름 또는 ID)")) " " input name="node" required size="18"; }
+                        label { (l.t("Runs as", "실행 방식")) " " select name="executor" {
+                            option value="wasm" selected { "wasm" }
+                            option value="docker" { "docker" }
+                            option value="microvm" { "microvm" }
+                        } }
+                        label class="check" { input type="checkbox" name="gpu" value="on"; " " (l.t("A GPU honeypot (wasm: WGSL over WebGPU, any GPU; docker: CUDA, NVIDIA)", "GPU 함정 (wasm: WebGPU의 WGSL, 모든 GPU; docker: CUDA, NVIDIA)")) }
+                        p class="dim" { (l.t("Any node, your own machines too. The result shows above when it ends.", "소유자 기기를 포함해 어느 노드에나 보냅니다. 끝나면 위 목록에 결과가 나옵니다.")) }
+                        button { (l.t("Send", "보내기")) }
                     }
                 }
             }
@@ -303,6 +320,42 @@ pub async fn save_policy(ctx: Ctx, headers: HeaderMap, Form(f): Form<PolicyForm>
     .await;
     match res {
         Ok(()) => ctx.done(ctx.t("Policy saved.", "정책을 저장했습니다.")),
+        Err(e) => ctx.fail(e, hx(&headers)),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct SendForm {
+    node: String,
+    executor: String,
+    gpu: Option<String>,
+}
+
+/// A built-in honeypot for one node now (1.25).
+pub async fn send(ctx: Ctx, headers: HeaderMap, Form(f): Form<SendForm>) -> Response {
+    let executor = match f.executor.as_str() {
+        "docker" => pumasi_proto::job::Executor::Docker,
+        "microvm" => pumasi_proto::job::Executor::Microvm,
+        _ => pumasi_proto::job::Executor::Wasm,
+    };
+    let gpu = f.gpu.is_some();
+    match ctx
+        .call(AdminOp::HoneypotSend {
+            node: f.node.trim().to_string(),
+            executor,
+            gpu,
+        })
+        .await
+    {
+        Ok(_) => ctx.done(format!(
+            "{} {}",
+            if gpu {
+                ctx.t("GPU honeypot sent to", "GPU 함정 작업을 보냈습니다:")
+            } else {
+                ctx.t("Honeypot sent to", "함정 작업을 보냈습니다:")
+            },
+            f.node.trim()
+        )),
         Err(e) => ctx.fail(e, hx(&headers)),
     }
 }

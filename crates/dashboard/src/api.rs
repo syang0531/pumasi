@@ -50,6 +50,7 @@ pub fn routes(uploads: DefaultBodyLimit) -> Router<St> {
         .route("/net", get(net))
         .route("/energy", get(energy))
         .route("/scores", get(scores))
+        .route("/gpus/health", get(gpu_health))
         .route("/jobs", post(submit).layer(uploads))
         .route("/jobs/{id}", get(job))
         .route("/jobs/{id}/cancel", post(cancel))
@@ -67,6 +68,8 @@ pub fn routes(uploads: DefaultBodyLimit) -> Router<St> {
             get(node_settings).put(set_node_settings),
         )
         .route("/nodes/{node}/energy", put(set_node_energy))
+        .route("/nodes/{node}/gpus/{gpu}/{action}", post(gpu_cordon))
+        .route("/nodes/{node}/honeypot", post(send_honeypot))
         .route("/nodes/{node}/{action}", post(node_action))
         .route("/upgrade", get(upgrade_status).post(upgrade_latest))
         .route("/upgrade/canary", get(canary))
@@ -846,6 +849,57 @@ async fn scores(axum::extract::State(st): S, a: Api, Query(q): Query<EnergyQuery
         a,
         AdminOp::ScoreHistory {
             days: q.days.unwrap_or(7),
+        },
+    )
+    .await
+}
+
+/// Cordoned GPUs and the latest GPU events (1.25).
+async fn gpu_health(axum::extract::State(st): S, a: Api) -> Response {
+    simple_read(st, a, AdminOp::GpuHealth).await
+}
+
+/// Cordons a node's GPU or clears it (1.25).
+async fn gpu_cordon(
+    axum::extract::State(st): S,
+    a: Api,
+    Path((node, gpu, action)): Path<(String, u32, String)>,
+) -> Response {
+    let cordon = match action.as_str() {
+        "cordon" => true,
+        "uncordon" => false,
+        _ => return error(StatusCode::NOT_FOUND, "actions: cordon, uncordon"),
+    };
+    simple(st, a, AdminOp::GpuCordon { node, gpu, cordon }).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HoneypotBody {
+    #[serde(default = "wasm")]
+    executor: pumasi_proto::job::Executor,
+    #[serde(default)]
+    gpu: bool,
+}
+
+fn wasm() -> pumasi_proto::job::Executor {
+    pumasi_proto::job::Executor::Wasm
+}
+
+/// A built-in honeypot for one node now (1.25, admin).
+async fn send_honeypot(
+    axum::extract::State(st): S,
+    a: Api,
+    Path(node): Path<String>,
+    Json(b): Json<HoneypotBody>,
+) -> Response {
+    simple(
+        st,
+        a,
+        AdminOp::HoneypotSend {
+            node,
+            executor: b.executor,
+            gpu: b.gpu,
         },
     )
     .await

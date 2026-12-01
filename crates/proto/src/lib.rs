@@ -11,6 +11,7 @@ pub mod confidential;
 pub mod economy;
 pub mod energy;
 pub mod gpu;
+pub mod gpuwatch;
 pub mod ha;
 pub mod job;
 pub mod limit;
@@ -86,7 +87,7 @@ pub const CONFIDENTIAL_PROTOCOL: u32 = 14;
 /// does not know them), and each side sends a newer message only to a
 /// peer whose minor has it. The protocol version itself stays, so a
 /// cluster upgrades in any order and without `--force`.
-pub const PROTOCOL_MINOR: u32 = 13;
+pub const PROTOCOL_MINOR: u32 = 14;
 /// The first minor with sleep and wake (1.5): the agent says when its
 /// machine is about to sleep ([`msg::FromAgent::Sleeping`]) and how it
 /// sleeps and wakes ([`msg::FromAgent::Power`]), and sends magic packets
@@ -155,6 +156,11 @@ pub const RUN_MINOR: u32 = 12;
 /// The first minor with the 1.24 fans: the agent sends its fans' speeds
 /// ([`msg::FromAgent::Fans`]) with each sample.
 pub const FAN_MINOR: u32 = 13;
+/// The first minor with the 1.25 GPUs: the agent sends its NVIDIA GPUs'
+/// Xid, ECC, throttling and PCIe events ([`msg::FromAgent::GpuHealth`]),
+/// says what each run did on its GPUs ([`msg::ReportTail::gpu`]) and
+/// lists the WebGPU features 1.25 added ([`webgpu::WebGpuFeature`]).
+pub const GPU_HEALTH_MINOR: u32 = 14;
 /// The protocol version as a literal, so it can be baked into
 /// [`BUILD_INFO`] with `concat!`.
 macro_rules! protocol_version {

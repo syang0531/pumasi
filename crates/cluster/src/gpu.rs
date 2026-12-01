@@ -330,6 +330,8 @@ pub(crate) struct GpuMaps<'a> {
     pub webgpu: &'a std::collections::HashMap<String, SignedWebGpu>,
     pub extra: &'a std::collections::HashMap<String, WebGpuExtraRecord>,
     pub config: &'a std::collections::HashMap<String, pumasi_proto::manage::NodeConfig>,
+    /// Cordoned GPUs (1.25), which placement treats as taken.
+    pub cordons: &'a std::collections::BTreeMap<(String, u32), crate::gpuhealth::CordonRecord>,
 }
 
 /// The node label that keeps runs from sharing a node's GPUs (1.10):
@@ -346,6 +348,22 @@ pub(crate) fn pick_gpus(
     executor: Executor,
     used: &GpuUse,
 ) -> Option<Vec<u32>> {
+    // Cordoned GPUs (1.25) count as taken whole.
+    let cordoned: Vec<u32> = maps
+        .cordons
+        .keys()
+        .filter(|(n, _)| n == id)
+        .map(|(_, g)| *g)
+        .collect();
+    let with_cordons;
+    let used = if cordoned.is_empty() {
+        used
+    } else {
+        let mut u = used.clone();
+        u.whole.extend(cordoned);
+        with_cordons = u;
+        &with_cordons
+    };
     match executor {
         Executor::Wasm => maps.webgpu.get(id).and_then(|w| {
             req.pick_webgpu_with(
@@ -564,6 +582,7 @@ impl State {
             webgpu: &self.webgpu,
             extra: &self.webgpu_extra,
             config: &self.mgmt.node_config,
+            cordons: &self.gpu_health.cordons,
         }
     }
 
@@ -739,6 +758,13 @@ impl State {
                     note = Some(match note {
                         Some(n) => format!("{n}; {shared}"),
                         None => shared,
+                    });
+                }
+                // A cordoned GPU (1.25) says so first.
+                if let Some(c) = self.gpu_cordon_note(&m.id, g.index) {
+                    note = Some(match note {
+                        Some(n) => format!("{c}; {n}"),
+                        None => c,
                     });
                 }
                 GpuView {
@@ -1159,5 +1185,56 @@ mod tests {
             billed_gflops(&p, &record(amd.clone(), vec![]), &amd).0,
             REFERENCE_GPU_GFLOPS
         );
+    }
+
+    /// Placement treats a cordoned GPU (1.25) as taken.
+    #[test]
+    fn cordoned_gpus_get_no_runs() {
+        use std::collections::{BTreeMap, HashMap};
+        let mut second = gpu(30_000, 0);
+        second.index = 1;
+        let mut rec = record(gpu(30_000, 0), vec![]);
+        rec.signed.profile.gpus.push(second);
+        let devices = HashMap::from([("n".to_string(), rec)]);
+        let (webgpu, extra, config) = (HashMap::new(), HashMap::new(), HashMap::new());
+        let mut cordons = BTreeMap::new();
+        let req = pumasi_proto::gpu::GpuRequest {
+            count: 1,
+            vendor: None,
+            min_vram_mib: 0,
+        };
+        let pick = |cordons: &BTreeMap<(String, u32), crate::gpuhealth::CordonRecord>| {
+            let maps = GpuMaps {
+                devices: &devices,
+                webgpu: &webgpu,
+                extra: &extra,
+                config: &config,
+                cordons,
+            };
+            pick_gpus(
+                &maps,
+                "n",
+                &req,
+                &GpuExt::default(),
+                Executor::Docker,
+                &GpuUse::default(),
+            )
+        };
+        assert_eq!(pick(&cordons), Some(vec![0]));
+        let cordon = |gpu: u32| crate::gpuhealth::CordonRecord {
+            node: "n".into(),
+            gpu,
+            reason: "3 hardware errors".into(),
+            by: "auto".into(),
+            since_unix: 1,
+        };
+        cordons.insert(("n".to_string(), 0), cordon(0));
+        assert_eq!(pick(&cordons), Some(vec![1]));
+        cordons.insert(("n".to_string(), 1), cordon(1));
+        assert_eq!(pick(&cordons), None);
+        // Another node's cordon changes nothing here.
+        cordons.clear();
+        cordons.insert(("m".to_string(), 0), cordon(0));
+        assert_eq!(pick(&cordons), Some(vec![0]));
     }
 }

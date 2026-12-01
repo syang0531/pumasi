@@ -241,6 +241,11 @@ pub struct Agent {
     report_tails: ReportTails,
     /// What runs draw (1.22).
     energy: crate::energy::Meter,
+    /// What runs do on their GPUs (1.25).
+    gpu_meter: crate::gpu::per_task::GpuMeter,
+    /// What the GPUs' health watcher found, for the control plane (1.25).
+    gpu_events: crate::gpu::health::GpuEvents,
+    _gpu_watch: Option<crate::gpu::health::Watcher>,
     /// The machine's sleep and wake (1.5).
     power: Arc<crate::power::Power>,
     /// Where new settings from the dashboard go (1.7); `None` for an
@@ -621,6 +626,27 @@ impl Agent {
             };
             tokio::task::spawn_blocking(move || Sampler::new(&dir, gpus)).await?
         };
+        // The NVIDIA GPUs' health (1.25).
+        let gpu_events = crate::gpu::health::GpuEvents::default();
+        let gpu_watch = {
+            let nvidia: Vec<(String, u32)> = match &devices {
+                Some(d) if config.gpus && config.fake_gpus.is_none() => d
+                    .profile
+                    .gpus
+                    .iter()
+                    .filter(|g| {
+                        g.vendor == pumasi_proto::gpu::GpuVendor::Nvidia
+                            && g.driver != "vfio-pci"
+                            && !g.pci.is_empty()
+                    })
+                    .map(|g| (g.pci.clone(), g.index))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let events = gpu_events.clone();
+            tokio::task::spawn_blocking(move || crate::gpu::health::Watcher::start(nvidia, events))
+                .await?
+        };
         let power = crate::power::Power::new(config.power.clone());
         Ok(Self {
             power,
@@ -653,10 +679,20 @@ impl Agent {
             stops: Default::default(),
             report_tails: Default::default(),
             energy: Default::default(),
+            gpu_meter: Default::default(),
+            gpu_events,
+            _gpu_watch: gpu_watch,
             settings_hook: None,
             restarting: watch::channel(None).0,
             _router: router,
         })
+    }
+
+    /// Where GPU health events wait for the control plane (1.25). Tests
+    /// push events here as a stand-in for a failing GPU.
+    #[doc(hidden)]
+    pub fn gpu_events(&self) -> crate::gpu::health::GpuEvents {
+        self.gpu_events.clone()
     }
 
     /// Lets the dashboard change this agent's settings through `hook`
@@ -1088,6 +1124,8 @@ impl Agent {
             let running = running.clone();
             let sampler = self.sampler.clone();
             let meter = self.energy.clone();
+            let gpu_meter = self.gpu_meter.clone();
+            let gpu_events = self.gpu_events.clone();
             let cpus = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(1) as f64;
@@ -1098,9 +1136,18 @@ impl Agent {
                     tick.tick().await;
                     let n = running.lock().unwrap().len() as u32;
                     let sampler = sampler.clone();
+                    let gpu_meter = gpu_meter.clone();
                     let Ok((m, extra, fans)) = tokio::task::spawn_blocking(move || {
                         let mut s = sampler.lock().unwrap();
                         let (m, extra) = s.sample(n);
+                        // What each run did on its GPUs (1.25): the
+                        // per-process figures only while runs hold GPUs.
+                        if gpu_meter.active() {
+                            let procs = s.gpu_processes();
+                            gpu_meter.sample(Instant::now(), &m.gpus, &procs);
+                        } else {
+                            gpu_meter.sample(Instant::now(), &m.gpus, &Default::default());
+                        }
                         (m, extra, s.fans().to_vec())
                     })
                     .await
@@ -1122,6 +1169,16 @@ impl Agent {
                     );
                     if out_tx.send(FromAgent::Metrics(Box::new(m))).is_err() {
                         break;
+                    }
+                    // What the GPUs' health watcher found, for a 1.25
+                    // control plane (an older one would not know it; the
+                    // queue keeps the newest).
+                    if cp_minor >= pumasi_proto::GPU_HEALTH_MINOR {
+                        let events = gpu_events.take();
+                        if !events.is_empty() && out_tx.send(FromAgent::GpuHealth(events)).is_err()
+                        {
+                            break;
+                        }
                     }
                     // The fans, for a 1.24 control plane (before the extra,
                     // which ends the sample there).
@@ -1161,7 +1218,18 @@ impl Agent {
             let _ = out_tx.send(FromAgent::GpuSharing(Box::new(self.gpu_sharing.clone())));
         }
         if cp_minor >= pumasi_proto::GPU_MINOR {
-            let _ = out_tx.send(FromAgent::WebGpuExtra(Box::new(self.webgpu_extra.clone())));
+            let extra = if cp_minor >= pumasi_proto::GPU_HEALTH_MINOR {
+                self.webgpu_extra.clone()
+            } else {
+                // A control plane before 1.25 knows only the first
+                // features.
+                let mut e = self.webgpu_extra.extra.clone();
+                for a in &mut e.adapters {
+                    a.features.retain(|f| f.before_1_25());
+                }
+                pumasi_proto::webgpu::SignedWebGpuExtra::sign(e, &self.key)
+            };
+            let _ = out_tx.send(FromAgent::WebGpuExtra(Box::new(extra)));
         }
         let mut docker = self.docker.clone();
         let microvm_on = self.microvm.is_some();
@@ -1777,6 +1845,7 @@ impl Agent {
                     adapters.map(|adapters| crate::webgpu::WebGpuTask {
                         gpu: g.clone(),
                         adapters,
+                        pids: Default::default(),
                     })
                 });
                 if webgpu.is_none() {
@@ -1829,6 +1898,33 @@ impl Agent {
         };
         let tails = self.report_tails.clone();
         let meter = self.energy.clone();
+        // What it does on its GPUs (1.25): a wasm run's adapters that are
+        // the machine's GPUs, a Docker run's GPUs.
+        let gpu_meter = self.gpu_meter.clone();
+        let held: Vec<crate::gpu::per_task::HeldGpu> = self
+            .devices
+            .borrow()
+            .as_ref()
+            .map(|d| {
+                d.profile
+                    .gpus
+                    .iter()
+                    .filter(|g| a.gpus.contains(&g.index) && g.driver != "vfio-pci")
+                    .map(|g| crate::gpu::per_task::HeldGpu {
+                        index: g.index,
+                        name: g.name.clone(),
+                        memory_bytes: g.vram_mib << 20,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let gpu_share = (!held.is_empty())
+            .then(|| crate::gpu::mps::share_of(&a.input.env))
+            .flatten();
+        let gpu_pids = crate::gpu::per_task::GpuPids::default();
+        if let Some(w) = webgpu.as_mut() {
+            w.pids = gpu_pids.clone();
+        }
         debug!(task = %a.task, executor = %a.executor, "starting task");
         tokio::spawn(async move {
             let _awake = awake;
@@ -1879,6 +1975,7 @@ impl Agent {
             let pull = io.pull.clone();
             let net_count = io.net_usage.clone();
             io.gpus = gpus;
+            io.gpu_pids = gpu_pids.clone();
             io.mps = mps_part;
             io.webgpu = webgpu;
             io.gpu_capabilities = a.gpu_capabilities.clone();
@@ -1972,10 +2069,12 @@ impl Agent {
                 io.gpus.iter().map(|g| g.index).collect(),
                 (a.executor != Executor::Wasm).then(|| io.cpu_feed.clone()),
             );
+            gpu_meter.start(task, held, gpu_pids, gpu_share);
             let result: Result<RunResult> = match a.executor {
                 Executor::Wasm => {
                     let Some(hash) = a.module_hash else {
                         meter.forget(task);
+                        gpu_meter.forget(task);
                         let _ = out_tx.send(FromAgent::Done(Box::new(error_report(
                             task,
                             "no module".into(),
@@ -2014,6 +2113,7 @@ impl Agent {
             };
             drop(streamer);
             let energy = meter.finish(task);
+            let gpu_use = gpu_meter.finish(task);
             periodic_done.store(true, std::sync::atomic::Ordering::Relaxed);
             // What the run used (1.21), for the job's runs and the hint.
             let mut run_use = result.as_ref().map(|r| r.usage).unwrap_or_default();
@@ -2122,6 +2222,7 @@ impl Agent {
                     net,
                     usage: (!run_use.is_empty()).then_some(run_use),
                     energy,
+                    gpu: gpu_use,
                 },
             );
             let sent = out_tx.send(FromAgent::Report {

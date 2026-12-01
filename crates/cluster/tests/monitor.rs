@@ -1121,3 +1121,212 @@ async fn telegram_ntfy_and_email_test_alerts_reach_their_servers() {
     client.close().await;
     cluster.shutdown().await.unwrap();
 }
+
+/// The 1.25 gate: a GPU whose health watcher reports Xid errors (a
+/// stand-in pushes them where NVML's would go) is cordoned after three
+/// hardware errors, says so on the node and in the `gpu` alert and
+/// Prometheus, and is cleared by hand. An application's own Xid (13) does
+/// not count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gpu_with_xid_errors_is_cordoned_until_cleared() {
+    use pumasi_proto::gpuwatch::{GpuEvent, GpuEventKind};
+    init_tracing();
+    let cluster = start_cluster(tempdir("cp"), None).await.unwrap();
+    let ticket = cluster
+        .create_join_ticket(Duration::from_secs(60), None)
+        .unwrap();
+    let config = AgentConfig {
+        data_dir: tempdir("gpu-box"),
+        name: "gpu-box".into(),
+        slots: Some(2),
+        net: NetMode::Local,
+        relays: Vec::new(),
+        bind: Some("127.0.0.1:0".parse().unwrap()),
+        docker: None,
+        microvm: None,
+        upgrade: None,
+        corrupt_results: false,
+        store_cache_bytes: None,
+        gpus: true,
+        fake_gpus: Some(
+            (0..2)
+                .map(|i| pumasi_proto::gpu::GpuInfo {
+                    index: i,
+                    vendor: pumasi_proto::gpu::GpuVendor::Nvidia,
+                    name: "NVIDIA GeForce RTX 3080".into(),
+                    uuid: format!("GPU-test-{i}"),
+                    pci: format!("0000:0{}:00.0", i + 1),
+                    vram_mib: 10 * 1024,
+                    driver: "570.86.15".into(),
+                    compute: "8.6".into(),
+                    display: false,
+                    fp32_gflops: 29_000,
+                    measured: true,
+                    mem_bw_gb_s: 760,
+                    hash_rate: 0,
+                    docker: true,
+                    vfio: false,
+                    render_node: String::new(),
+                })
+                .collect(),
+        ),
+        webgpu: None,
+        gpu_graphics: None,
+        docker_wsl_libs: None,
+        gpu_mps: false,
+        power: Default::default(),
+        max_cpu_percent: None,
+        availability: None,
+        bench: None,
+    };
+    let agent = Agent::new(config).await.unwrap();
+    let events = agent.gpu_events();
+    let xid = |gpu: u32, code: u64| GpuEvent {
+        gpu,
+        kind: GpuEventKind::Xid(code),
+        unix: 0,
+    };
+    // An application fault, two hardware errors, and a GPU it does not
+    // have: not yet.
+    for e in [xid(1, 13), xid(1, 79), xid(1, 79), xid(7, 79)] {
+        events.push(e);
+    }
+    let endpoint = agent.endpoint().clone();
+    let handle = tokio::spawn(agent.join(ticket));
+    wait_online(&cluster, 1).await;
+    let client = admin(&cluster).await;
+    let health = || async {
+        let AdminResponse::GpuHealth(h) = client.call(AdminOp::GpuHealth).await.unwrap() else {
+            panic!()
+        };
+        *h
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let h = loop {
+        let h = health().await;
+        if h.events.len() >= 3 || Instant::now() > deadline {
+            break h;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(h.events.len(), 3, "{h:#?}");
+    assert!(h.cordons.is_empty(), "{h:#?}");
+    assert_eq!(h.events[0].node_name, "gpu-box");
+
+    // A third hardware error (Xid 48, a double-bit ECC error) cordons it.
+    events.push(xid(1, 48));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let h = loop {
+        let h = health().await;
+        if !h.cordons.is_empty() || Instant::now() > deadline {
+            break h;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(h.cordons.len(), 1, "{h:#?}");
+    let c = &h.cordons[0];
+    assert_eq!((c.gpu, c.by.as_str()), (1, "auto"));
+    assert!(c.reason.contains("3 hardware errors"), "{}", c.reason);
+    assert_eq!(c.gpu_name, "NVIDIA GeForce RTX 3080");
+    let node = cluster
+        .status()
+        .nodes
+        .into_iter()
+        .find(|n| n.info.name == "gpu-box")
+        .unwrap();
+    let note = node.gpus[1].note.clone().unwrap_or_default();
+    assert!(note.contains("cordoned"), "{note}");
+    assert!(
+        node.gpus[0]
+            .note
+            .as_deref()
+            .is_none_or(|n| !n.contains("cordoned"))
+    );
+    assert!(
+        cluster
+            .prometheus_text()
+            .contains("pumasi_node_gpus_cordoned{"),
+        "the gauge"
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let AdminResponse::Alerts(v) = client.call(AdminOp::Alerts).await.unwrap() else {
+            panic!()
+        };
+        if v.firing
+            .iter()
+            .any(|a| a.rule == "gpu" && a.subject == "gpu-box")
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no gpu alert: {:?}", v.firing);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    // By hand: the other GPU, then both cleared.
+    let AdminResponse::GpuHealth(h) = client
+        .call(AdminOp::GpuCordon {
+            node: "gpu-box".into(),
+            gpu: 0,
+            cordon: true,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(h.cordons.len(), 2);
+    assert!(h.cordons.iter().any(|c| c.gpu == 0 && c.by != "auto"));
+    assert!(
+        client
+            .call(AdminOp::GpuCordon {
+                node: "gpu-box".into(),
+                gpu: 5,
+                cordon: true,
+            })
+            .await
+            .is_err(),
+        "no such GPU"
+    );
+    for gpu in [0, 1] {
+        client
+            .call(AdminOp::GpuCordon {
+                node: "gpu-box".into(),
+                gpu,
+                cordon: false,
+            })
+            .await
+            .unwrap();
+    }
+    assert!(health().await.cordons.is_empty());
+    assert!(
+        client
+            .call(AdminOp::GpuCordon {
+                node: "gpu-box".into(),
+                gpu: 1,
+                cordon: false,
+            })
+            .await
+            .is_err(),
+        "not cordoned"
+    );
+    let AdminResponse::Events(ev) = client
+        .call(AdminOp::Events {
+            after: 0,
+            since_unix: 0,
+            limit: 200,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    for kind in ["gpu.xid", "gpu.cordoned", "gpu.cordon", "gpu.uncordon"] {
+        assert!(ev.iter().any(|e| e.kind == kind), "no {kind} event");
+    }
+
+    client.close().await;
+    handle.abort();
+    endpoint.close().await;
+    cluster.shutdown().await.unwrap();
+}

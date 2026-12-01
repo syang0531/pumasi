@@ -357,6 +357,23 @@ impl TaskNet {
     pub fn usage(&self) -> NetUsage {
         self.gateway.usage()
     }
+
+    /// Removes the helper and waits for it to go (dropping only starts
+    /// that), so it is gone by the time the run's result is reported.
+    pub async fn close(mut self) {
+        self._pump.abort();
+        let bin = std::mem::take(&mut self._guard.bin);
+        let mut cmd = crate::wsl_docker::docker_command(&bin);
+        cmd.args(["rm", "-f", &self.name])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        match tokio::time::timeout(Duration::from_secs(60), cmd.status()).await {
+            Ok(Ok(s)) if s.success() => {}
+            // Not removed: the guard tries again when this is dropped.
+            _ => self._guard.bin = bin,
+        }
+    }
 }
 
 impl Drop for TaskNet {
@@ -373,6 +390,10 @@ struct HelperGuard {
 
 impl Drop for HelperGuard {
     fn drop(&mut self) {
+        if self.bin.is_empty() {
+            // Already removed (`TaskNet::close`).
+            return;
+        }
         let mut cmd = crate::wsl_docker::docker_command(&self.bin);
         cmd.args(["rm", "-f", &self.name])
             .stdin(Stdio::null())

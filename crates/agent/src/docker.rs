@@ -544,9 +544,9 @@ impl DockerExecutor {
             rand_u32()
         );
         // An allow list or a cap: the gateway, through a helper container
-        // whose network the task's joins (1.27). Removed after the task's
-        // container (declared before its guard).
-        let task_net = match &io.net {
+        // whose network the task's joins (1.27). Removed (and waited for)
+        // once the task's container has stopped, before the result goes out.
+        let mut task_net = match &io.net {
             Some(net) if spec.network => match &self.net {
                 Ok(n) => Some(n.start(&name, net.clone()).await?),
                 Err(why) => bail!("this node's Docker cannot take allow lists: {why}"),
@@ -676,8 +676,9 @@ impl DockerExecutor {
             }
         };
         let usage = sampler.finish().await;
-        if let Some(n) = &task_net {
+        if let Some(n) = task_net.take() {
             io.net_usage.set(n.usage());
+            n.close().await;
         }
         if let Some(c) = &io.checkpoint
             && c.stop.delivered()

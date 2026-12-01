@@ -10,6 +10,7 @@ mod logfile;
 mod manage;
 mod monitor;
 mod own_upgrade;
+mod release_cmd;
 mod security;
 mod service;
 mod store_cmd;
@@ -536,9 +537,14 @@ enum Cmd {
     /// Nodes, jobs (submit, live output, downloads), storage, CU, invites,
     /// prices and events, plus a JSON API under /api/v1.
     Ui(ui::UiArgs),
-    /// Control plane replicas (high availability): status, invite, remove.
+    /// Control plane replicas (high availability): status, invite, remove,
+    /// step down.
     #[command(subcommand)]
     Ha(ha_cmd::HaCmd),
+    /// Release signing (1.28): make the release key, sign a release, check
+    /// a downloaded one.
+    #[command(subcommand)]
+    Release(release_cmd::ReleaseCmd),
     /// Copy the control plane's state (jobs, ledger, accounts, receipts,
     /// datasets, settings) and the cluster key into FILE, for `pumasi
     /// cluster restore`.
@@ -1800,6 +1806,7 @@ async fn run(cli: Cli) -> Result<i32> {
         }
         Cmd::Cluster(ClusterCmd::Restore { file }) => ha_cmd::restore(&home, &file),
         Cmd::Ha(cmd) => ha_cmd::run(&home, cmd).await,
+        Cmd::Release(cmd) => release_cmd::run(cmd),
         Cmd::Backup { file, admin } => ha_cmd::backup(&home, &admin, &file).await,
         Cmd::Top {
             interval,

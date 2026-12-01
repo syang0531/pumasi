@@ -6,7 +6,10 @@
 //! nodes run, and checks each one before it is used: the SHA-256 must match
 //! `SHA256SUMS`, the file must be a pumasi binary for that platform (its
 //! executable header), and its build marker must carry the release's
-//! version. The binaries then go into the release store and the rollout
+//! version. Since 1.28 a release is also checked against its signed
+//! metadata ([`pumasi_proto::signing`]) when this binary was built with a
+//! release key: the signature, the tag it was made for, the digest of
+//! `SHA256SUMS`, and for the newest release its expiry. The binaries then go into the release store and the rollout
 //! starts exactly as for `pumasi upgrade rollout`: the control plane signs
 //! each with the cluster key and agents verify that signature, the size
 //! and the hash again before they run anything.
@@ -18,6 +21,8 @@ use pumasi_proto::release::{
     FetchState, LatestReleaseView, MAX_BINARY_BYTES, ReleaseFile, Target, asset_name,
     detect_target, hex, parse_sha256sums, read_build_info, same_version, sha256, sha256_file,
 };
+
+use pumasi_proto::signing;
 
 use crate::rollout::ReleaseStore;
 
@@ -158,6 +163,62 @@ async fn get_capped(
     Ok(out)
 }
 
+/// A small file of a release, or `None` when the release has none (404).
+async fn get_optional(http: &reqwest::Client, url: &str) -> Result<Option<Vec<u8>>> {
+    let resp = http
+        .get(url)
+        .send()
+        .await
+        .with_context(|| format!("GET {url}"))?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    ensure!(resp.status().is_success(), "GET {url}: {}", resp.status());
+    let bytes = resp.bytes().await.with_context(|| format!("GET {url}"))?;
+    ensure!(
+        bytes.len() <= signing::MAX_META_BYTES,
+        "GET {url}: response too large"
+    );
+    Ok(Some(bytes.to_vec()))
+}
+
+/// How a release's signature is checked (1.28).
+pub(crate) struct Trust<'a> {
+    /// The release keys this control plane trusts; empty: none checked.
+    pub keys: &'a [[u8; 32]],
+    /// The newest release (not one named): its signature must not have
+    /// expired.
+    pub fresh: bool,
+}
+
+/// Reads and checks the signed metadata of release `tag` against its
+/// `SHA256SUMS`.
+pub(crate) async fn check_signature(
+    http: &reqwest::Client,
+    source: &str,
+    tag: &str,
+    sums: &[u8],
+    trust: &Trust<'_>,
+) -> Result<Option<signing::ReleaseMeta>> {
+    if trust.keys.is_empty() {
+        return Ok(None);
+    }
+    let url = |f: &str| source_url(source, &format!("download/{tag}/{f}"));
+    let meta = get_optional(http, &url(signing::RELEASE_ASSET)).await?;
+    let keys = get_optional(http, &url(signing::KEYS_ASSET)).await?;
+    signing::check_release(
+        &signing::Check {
+            trusted: trust.keys,
+            tag,
+            sums,
+            now_unix: crate::state::now_unix(),
+            fresh: trust.fresh,
+        },
+        meta.as_deref(),
+        keys.as_deref(),
+    )
+}
+
 /// Downloads and checks the binaries of release `tag` for `targets` into
 /// the release store. Platforms the release has no binary for are left
 /// out; `progress` hears what it is doing.
@@ -166,12 +227,17 @@ pub(crate) async fn fetch_release(
     tag: &str,
     targets: &BTreeSet<Target>,
     releases: &ReleaseStore,
+    trust: &Trust<'_>,
     progress: &(dyn Fn(String) + Send + Sync),
 ) -> Result<(Vec<ReleaseFile>, Vec<Target>)> {
     let http = pumasi_proto::registry::http_client()?;
     progress("reading SHA256SUMS".into());
     let sums_url = source_url(source, &format!("download/{tag}/SHA256SUMS"));
     let sums = get_capped(&http, &sums_url, MAX_SUMS_BYTES as u64, &|_, _| {}).await?;
+    if !trust.keys.is_empty() {
+        progress("checking the release signature".into());
+    }
+    check_signature(&http, source, tag, &sums, trust).await?;
     let sums = parse_sha256sums(&String::from_utf8_lossy(&sums));
     ensure!(!sums.is_empty(), "{sums_url} lists no files");
     let mut out = Vec::new();

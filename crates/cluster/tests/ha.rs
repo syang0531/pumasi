@@ -1053,15 +1053,24 @@ async fn replicas_upgrade_one_at_a_time() {
     let c = restart(&dir_c, &bind_c).await;
     c.report_version_for_tests(&version);
 
-    // Then the leader, while a job runs: it steps down, one of the others
-    // takes over, and the job finishes there.
-    eventually(60, "the leader's turn", || a.may_restart(&version)).await;
+    // Then the leader, while a job runs: it hands leadership to one of the
+    // others before it restarts (1.28), and the job finishes there.
     let slow = submit(
         &client,
         submission((0..4).map(|_| vec!["slow", "spin"]).collect()),
     )
     .await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
+    eventually(60, "the leader's turn", || a.may_restart(&version)).await;
+    assert!(!a.is_leader(), "the leader did not hand over before restarting");
+    eventually(10, "a follower took over", || async {
+        if b.is_leader() || c.is_leader() {
+            Ok(())
+        } else {
+            Err("no new leader".to_string())
+        }
+    })
+    .await;
     a.shutdown().await.unwrap();
     let a = restart(&dir_a, &bind_a).await;
     a.report_version_for_tests(&version);

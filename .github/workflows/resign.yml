@@ -1,0 +1,44 @@
+name: Re-sign the newest release
+
+# Signed releases (1.28): a release signature expires after 45 days, so a
+# mirror that stopped following GitHub (or someone replaying an old
+# "newest" release) is noticed: `pumasi upgrade latest` and the install
+# scripts refuse an expired signature for the newest release. This signs
+# the newest release's SHA256SUMS again every week, with openssl only
+# (scripts/sign-release.sh), and replaces its release.json.
+
+on:
+  schedule:
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  resign:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sign the newest release again
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUMASI_RELEASE_KEY: ${{ secrets.PUMASI_RELEASE_KEY }}
+        run: |
+          if [ -z "$PUMASI_RELEASE_KEY" ]; then
+            echo "no PUMASI_RELEASE_KEY yet: releases are not signed"
+            exit 0
+          fi
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          mkdir -p r
+          gh release download "$tag" -R "$GITHUB_REPOSITORY" -p SHA256SUMS -D r
+          # Only a release that was signed when it was published (by this
+          # key or one its key list names) is signed again.
+          if ! gh release download "$tag" -R "$GITHUB_REPOSITORY" -p release.json -D r/old; then
+            echo "$tag was published without a signature; not signing it now"
+            exit 0
+          fi
+          sh scripts/sign-release.sh "$tag" r/SHA256SUMS > r/release.json
+          cat r/release.json
+          gh release upload "$tag" r/release.json --clobber -R "$GITHUB_REPOSITORY"
+          echo "signed $tag again"

@@ -5,6 +5,13 @@ name: Release
 # build provenance attestations and the install scripts as a GitHub
 # release. Pull requests that touch the release setup
 # run the builds without publishing.
+#
+# Signed releases (1.28): once the repository secret PUMASI_RELEASE_KEY
+# holds the project's Ed25519 release key (`pumasi release keygen`, see
+# docs/signing.md), every binary is built trusting its public key, the
+# release carries release.json (SHA256SUMS signed, with the tag and an
+# expiry) and the install scripts check it. resign.yml signs the newest
+# release again every week. Without the secret, releases stay unsigned.
 
 on:
   push:
@@ -23,6 +30,30 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # The public half of the release key, for the builds to trust (empty
+  # until the secret is set).
+  key:
+    runs-on: ubuntu-latest
+    outputs:
+      pubkey: ${{ steps.pub.outputs.pubkey }}
+    steps:
+      - id: pub
+        env:
+          KEY: ${{ secrets.PUMASI_RELEASE_KEY }}
+        run: |
+          if [ -z "$KEY" ]; then
+            echo "no PUMASI_RELEASE_KEY: binaries trust no release key, and the release is not signed"
+            echo "pubkey=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          umask 077
+          printf '%s\n' "$KEY" > "$RUNNER_TEMP/key.pem"
+          pub=$(openssl pkey -in "$RUNNER_TEMP/key.pem" -pubout -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \n')
+          rm -f "$RUNNER_TEMP/key.pem"
+          [ ${#pub} -eq 64 ] || { echo "PUMASI_RELEASE_KEY is not an Ed25519 key"; exit 1; }
+          echo "release key $pub"
+          echo "pubkey=$pub" >> "$GITHUB_OUTPUT"
+
   # The microVM guest init, a static Linux binary, built once per CPU
   # architecture and embedded into every pumasi binary of that
   # architecture, so `pumasi vm setup` needs no Linux toolchain (Windows,
@@ -61,7 +92,7 @@ jobs:
 
   build:
     name: build (${{ matrix.asset }})
-    needs: guest
+    needs: [guest, key]
     strategy:
       fail-fast: false
       matrix:
@@ -110,6 +141,8 @@ jobs:
     env:
       # Old Intel Macs (2013-2014) run macOS 10.15 at the latest.
       MACOSX_DEPLOYMENT_TARGET: "10.15"
+      # The release key the binary trusts (1.28; empty without one).
+      PUMASI_RELEASE_PUBKEY: ${{ needs.key.outputs.pubkey }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
@@ -244,7 +277,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [build, sign]
+    needs: [key, build, sign]
     # After an unsigned build too: `sign` is skipped until SignPath is set up.
     if: always() && needs.build.result == 'success' && (needs.sign.result == 'success' || needs.sign.result == 'skipped')
     runs-on: ubuntu-latest
@@ -280,14 +313,37 @@ jobs:
             grep -aqo "pumasi-build-info:$want" "$f" || { echo "$f: no build marker $want"; exit 1; }
           done
       - name: Checksums
+        env:
+          PUBKEY: ${{ needs.key.outputs.pubkey }}
         run: |
           cp scripts/install.sh scripts/install.ps1 dist/
+          # The install scripts check signatures against the release key.
+          if [ -n "$PUBKEY" ]; then
+            sed -i "s/@PUMASI_RELEASE_PUBKEY@/$PUBKEY/" dist/install.sh dist/install.ps1
+          fi
           chmod +x dist/pumasi-linux-* dist/pumasi-macos-*
           (cd dist && sha256sum pumasi-* install.sh install.ps1 > SHA256SUMS && cat SHA256SUMS)
+      # release.json: SHA256SUMS signed with the release key, for this tag
+      # (pull requests sign a stand-in tag), with keys.json when the key
+      # was replaced (release/keys.json, docs/signing.md).
+      - name: Sign the release
+        if: needs.key.outputs.pubkey != ''
+        env:
+          PUMASI_RELEASE_KEY: ${{ secrets.PUMASI_RELEASE_KEY }}
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then tag="$GITHUB_REF_NAME"
+          else tag="v$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)+ci.${GITHUB_SHA::7}"; fi
+          sh scripts/sign-release.sh "$tag" dist/SHA256SUMS > dist/release.json
+          if [ -f release/keys.json ]; then cp release/keys.json dist/keys.json; fi
+          cat dist/release.json
+          # The binary just built checks it with the key built into it.
+          dist/pumasi-linux-x86_64 release verify dist --tag "$tag" --fresh
       - name: Install script against these assets
         run: |
-          sh scripts/install.sh --base-url "$PWD/dist" --dir "$RUNNER_TEMP/bin"
+          # The published script: it checks the signature when there is a key.
+          sh dist/install.sh --base-url "$PWD/dist" --dir "$RUNNER_TEMP/bin" 2>&1 | tee install.log
           "$RUNNER_TEMP/bin/pumasi" --version
+          if [ -f dist/release.json ]; then grep -q "signature ok" install.log; fi
       # Attestations need a public repository (or GitHub Enterprise Cloud).
       - name: Attest build provenance
         if: startsWith(github.ref, 'refs/tags/') && !github.event.repository.private

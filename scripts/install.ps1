@@ -29,6 +29,13 @@ param(
     [switch]$NoPath
 )
 
+# 1.28: the release signing key (Ed25519, hex), filled in when the
+# release is published. Windows PowerShell has no Ed25519, so the
+# signature is checked by an installed pumasi.exe (1.28 or newer) when
+# there is one; a first install relies on HTTPS and SHA256SUMS.
+$ReleaseKey = '@PUMASI_RELEASE_PUBKEY@'
+if ($ReleaseKey.StartsWith('@')) { $ReleaseKey = '' }
+
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -104,6 +111,39 @@ try {
     $got = (Get-FileHash -Algorithm SHA256 $exeTmp).Hash.ToLower()
     if ($got -ne $want) { throw "checksum mismatch for ${asset}: got $got, expected $want" }
     Write-Host "checksum ok ($got)"
+
+    if ($ReleaseKey) {
+        $meta = Join-Path $tmp 'release.json'
+        try { Get-Asset 'release.json' $meta } catch { throw "release $Version is not signed (no release.json): $_" }
+        $keysJson = Join-Path $tmp 'keys.json'
+        try { Get-Asset 'keys.json' $keysJson } catch { Remove-Item -Force $keysJson -ErrorAction SilentlyContinue }
+        $signed = (Get-Content -Raw $meta | ConvertFrom-Json).signed
+        $payload = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($signed)) | ConvertFrom-Json
+        $tag = $payload.tag
+        if ($Version -ne 'latest' -and $tag -ne $Version) { throw "release.json was signed for $tag, not $Version" }
+        $installed = $null
+        foreach ($c in @((Join-Path $Dir 'pumasi.exe'), (Get-Command pumasi.exe -ErrorAction SilentlyContinue).Source)) {
+            if ($c -and (Test-Path $c)) {
+                & $c release verify --help *> $null
+                if ($LASTEXITCODE -eq 0) { $installed = $c; break }
+            }
+        }
+        if ($installed) {
+            $check = Join-Path $tmp 'check'
+            New-Item -ItemType Directory -Path $check | Out-Null
+            Copy-Item $sums, $meta $check
+            if (Test-Path $keysJson) { Copy-Item $keysJson $check }
+            Copy-Item $exeTmp (Join-Path $check $asset)
+            $verifyArgs = @('release', 'verify', $check, '--tag', $tag, '--key', $ReleaseKey)
+            if ($Version -eq 'latest') { $verifyArgs += '--fresh' }
+            & $installed @verifyArgs
+            if ($LASTEXITCODE -ne 0) { throw "the release does not pass the installed pumasi's signature check" }
+            Write-Host "signature ok ($tag, checked by $installed)"
+        } else {
+            Write-Host ("note: no pumasi 1.28 or newer is installed to check release.json's signature; " +
+                'this install relies on HTTPS and SHA256SUMS, and later upgrades check signatures')
+        }
+    }
 
     # Try it before it replaces anything: Smart App Control and other
     # application control policies block unsigned binaries at this point.

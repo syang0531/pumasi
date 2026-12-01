@@ -29,6 +29,7 @@ pub mod release;
 pub mod replica;
 pub mod s3;
 pub mod sched;
+pub mod signing;
 pub mod scim;
 pub mod sso;
 pub mod store;

@@ -86,4 +86,9 @@ iroh-relay = { version = "1.4", default-features = false, features = ["server", 
 futures = "0.3"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query", "form", "json", "multipart"] }
 # Control plane high availability (phase 13).
-openraft = { version = "=0.9.25", default-features = false, features = ["serde", "storage-v2"] }
+openraft = { version = "0.10.2", default-features = false, features = ["serde", "tokio-rt"] }
+# The 0.9 wire messages (chunked snapshots, AppendEntries replies), so
+# 1.28 replicas talk to 1.27 ones during an upgrade.
+openraft-legacy = { version = "0.10.2", features = ["serde"] }
+# Tests: messages and stored data exactly as 1.27 (openraft 0.9) wrote them.
+openraft09 = { package = "openraft", version = "=0.9.25", default-features = false, features = ["serde", "storage-v2"] }

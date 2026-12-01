@@ -30,13 +30,13 @@
 //! The file store's data is not in the log: followers copy the leader's
 //! tagged collections in the background ([`mirror`]).
 
-// openraft's own error type is large; the storage traits return it.
+// openraft's own error type is large; the network traits return it.
 #![allow(clippy::result_large_err)]
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt::Debug,
-    io::Cursor,
+    io::{self, Cursor},
     ops::RangeBounds,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -44,21 +44,25 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use futures::TryStreamExt;
 use iroh::{Endpoint, EndpointAddr, EndpointId, endpoint::Connection};
 use openraft::{
-    AnyError, ChangeMembers, Config, Entry, EntryPayload, LogId, LogState, Raft, RaftLogReader,
-    RaftMetrics, RaftNetwork, RaftNetworkFactory, RaftSnapshotBuilder, ServerState, Snapshot,
-    SnapshotMeta, SnapshotPolicy, StorageError, StorageIOError, StoredMembership, Vote,
-    error::{
-        ChangeMembershipError, ClientWriteError, InstallSnapshotError, NetworkError, RPCError,
-        RaftError, RemoteError, Unreachable,
-    },
+    AnyError, ChangeMembers, Config, EntryPayload, LogState, OptionalSend, Raft, RaftLogReader,
+    RaftMetrics, RaftNetworkFactory, RaftSnapshotBuilder, ServerState,
+    Snapshot, SnapshotMeta, SnapshotPolicy, StoredMembership,
+    async_runtime::WatchReceiver,
+    errors::{ChangeMembershipError, ClientWriteError, RPCError, RaftError, Unreachable},
     network::RPCOption,
     raft::{
-        AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest,
-        InstallSnapshotResponse, VoteRequest, VoteResponse,
+        AppendEntriesRequest, TransferLeaderRequest, TransferLeaderResponse, VoteRequest,
+        VoteResponse,
     },
-    storage::{LogFlushed, RaftLogStorage, RaftStateMachine},
+    storage::{EntryResponder, IOFlushed, RaftLogStorage, RaftStateMachine},
+    type_config::alias::{EntryOf, LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf},
+};
+use openraft_legacy::network_v1::{
+    Adapter, AppendEntriesResponse, ChunkedSnapshotReceiver, InstallSnapshotError,
+    InstallSnapshotRequest, InstallSnapshotResponse, RaftNetwork, SnapshotReceiverFactory,
 };
 use pumasi_proto::{
     RAFT_ALPN, Secret,
@@ -90,6 +94,9 @@ pub const LEASE: Duration = Duration::from_secs(3);
 pub const ADDRESS_EVERY: Duration = Duration::from_secs(30);
 /// How old a signed address may be when the leader gets it.
 const MOVED_MAX_AGE: Duration = Duration::from_secs(600);
+/// How long a leadership transfer may take before the old leader gives up
+/// waiting for it (1.28).
+pub const TRANSFER_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What a replica signs when it tells the leader its new address.
 fn moved_bytes(addr: &EndpointAddr, unix_ms: u64) -> Vec<u8> {
@@ -155,6 +162,8 @@ impl std::fmt::Display for Request {
     }
 }
 
+// The default (advanced) leader id, as openraft 0.9 had: entries, votes
+// and memberships stored by 1.27 read back unchanged (1.28).
 openraft::declare_raft_types!(
     pub TypeConfig:
         D = Request,
@@ -165,27 +174,31 @@ openraft::declare_raft_types!(
 
 pub type NodeId = u64;
 type C = TypeConfig;
-type SErr = StorageError<NodeId>;
+type RaftLogId = LogIdOf<C>;
+type RaftVote = VoteOf<C>;
+type RaftEntry = EntryOf<C>;
+type Stored = StoredMembershipOf<C>;
+type Meta = SnapshotMetaOf<C>;
+/// What snapshots are held in.
+type SnapshotData = Cursor<Vec<u8>>;
+type RaftSnapshot = SnapshotOf<C, SnapshotData>;
+pub type RaftNode = Raft<C, StateMachine>;
 
 /// The Raft node id of an endpoint: its first 8 bytes.
 pub fn node_id(id: &EndpointId) -> NodeId {
     u64::from_le_bytes(id.as_bytes()[..8].try_into().expect("8 bytes"))
 }
 
-fn io_read(e: impl std::fmt::Display) -> SErr {
-    StorageIOError::read(AnyError::error(e.to_string())).into()
-}
-
-fn io_write(e: impl std::fmt::Display) -> SErr {
-    StorageIOError::write(AnyError::error(e.to_string())).into()
+fn io_err(e: impl std::fmt::Display) -> io::Error {
+    io::Error::other(e.to_string())
 }
 
 fn enc<T: Serialize>(v: &T) -> Vec<u8> {
     postcard::to_stdvec(v).expect("raft state encodes")
 }
 
-fn dec<T: serde::de::DeserializeOwned>(b: &[u8]) -> Result<T, SErr> {
-    postcard::from_bytes(b).map_err(io_read)
+fn dec<T: serde::de::DeserializeOwned>(b: &[u8]) -> Result<T, io::Error> {
+    postcard::from_bytes(b).map_err(io_err)
 }
 
 pub fn raft_config() -> Result<Arc<Config>> {
@@ -200,6 +213,8 @@ pub fn raft_config() -> Result<Arc<Config>> {
         max_in_snapshot_log_to_keep: 1000,
         purge_batch_size: 256,
         snapshot_max_chunk_size: 4 * 1024 * 1024,
+        // Pre-Vote is a message 1.27 replicas do not know; off, as in 0.9.
+        enable_pre_vote: Some(false),
         ..Default::default()
     };
     Ok(Arc::new(c.validate().context("raft config")?))
@@ -209,7 +224,9 @@ pub fn raft_config() -> Result<Arc<Config>> {
 // Log storage
 // ---------------------------------------------------------------------------
 
-/// The Raft log in its own redb file.
+/// The Raft log in its own redb file. Entries, the vote and the log ids
+/// are stored as openraft 0.9 wrote them (the encodings did not change in
+/// 0.10), so a 1.27 replica's log is read as it is.
 #[derive(Clone)]
 pub struct LogStore {
     db: Arc<Database>,
@@ -225,60 +242,64 @@ impl LogStore {
         Ok(Self { db: Arc::new(db) })
     }
 
-    fn meta<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<Option<T>, SErr> {
-        let tx = self.db.begin_read().map_err(io_read)?;
-        let t = tx.open_table(LOG_META).map_err(io_read)?;
-        match t.get(key).map_err(io_read)? {
+    fn meta<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<Option<T>, io::Error> {
+        let tx = self.db.begin_read().map_err(io_err)?;
+        let t = tx.open_table(LOG_META).map_err(io_err)?;
+        match t.get(key).map_err(io_err)? {
             Some(v) => Ok(Some(dec(v.value())?)),
             None => Ok(None),
         }
     }
 
-    fn put_meta<T: Serialize>(&self, key: &str, v: &T) -> Result<(), SErr> {
-        let tx = self.db.begin_write().map_err(io_write)?;
+    fn put_meta<T: Serialize>(&self, key: &str, v: &T) -> Result<(), io::Error> {
+        let tx = self.db.begin_write().map_err(io_err)?;
         tx.open_table(LOG_META)
-            .map_err(io_write)?
+            .map_err(io_err)?
             .insert(key, enc(v).as_slice())
-            .map_err(io_write)?;
-        tx.commit().map_err(io_write)
+            .map_err(io_err)?;
+        tx.commit().map_err(io_err)
     }
 }
 
 impl RaftLogReader<C> for LogStore {
-    async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + Send>(
+    async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + OptionalSend>(
         &mut self,
         range: RB,
-    ) -> Result<Vec<Entry<C>>, SErr> {
-        let tx = self.db.begin_read().map_err(io_read)?;
-        let t = tx.open_table(LOG).map_err(io_read)?;
+    ) -> Result<Vec<RaftEntry>, io::Error> {
+        let tx = self.db.begin_read().map_err(io_err)?;
+        let t = tx.open_table(LOG).map_err(io_err)?;
         let mut out = Vec::new();
-        for row in t.range(range).map_err(io_read)? {
-            let (_, v) = row.map_err(io_read)?;
+        for row in t.range(range).map_err(io_err)? {
+            let (_, v) = row.map_err(io_err)?;
             out.push(dec(v.value())?);
         }
         Ok(out)
+    }
+
+    async fn read_vote(&mut self) -> Result<Option<RaftVote>, io::Error> {
+        self.meta(VOTE)
     }
 }
 
 impl RaftLogStorage<C> for LogStore {
     type LogReader = Self;
 
-    async fn get_log_state(&mut self) -> Result<LogState<C>, SErr> {
+    async fn get_log_state(&mut self) -> Result<LogState<C>, io::Error> {
         // Stored as an `Option` (see `purge`). Decoding it as a bare
         // `LogId` read the option's tag as the term and the leader's node id
         // as the index: a replica that had purged at an entry of a leader
         // with a nonzero id could not start again (1.13).
-        let purged: Option<LogId<NodeId>> = self.meta::<Option<LogId<NodeId>>>(PURGED)?.flatten();
+        let purged: Option<RaftLogId> = self.meta::<Option<RaftLogId>>(PURGED)?.flatten();
         let last = {
-            let tx = self.db.begin_read().map_err(io_read)?;
-            let t = tx.open_table(LOG).map_err(io_read)?;
-            match t.last().map_err(io_read)? {
-                Some((_, v)) => Some(dec::<Entry<C>>(v.value())?.log_id),
+            let tx = self.db.begin_read().map_err(io_err)?;
+            let t = tx.open_table(LOG).map_err(io_err)?;
+            match t.last().map_err(io_err)? {
+                Some((_, v)) => Some(dec::<RaftEntry>(v.value())?.log_id),
                 None => None,
             }
         };
         Ok(LogState {
-            last_purged_log_id: purged,
+            last_purged_log_id: purged.clone(),
             last_log_id: last.or(purged),
         })
     }
@@ -287,68 +308,60 @@ impl RaftLogStorage<C> for LogStore {
         self.clone()
     }
 
-    async fn save_vote(&mut self, vote: &Vote<NodeId>) -> Result<(), SErr> {
+    async fn save_vote(&mut self, vote: &RaftVote) -> Result<(), io::Error> {
         self.put_meta(VOTE, vote)
     }
 
-    async fn read_vote(&mut self) -> Result<Option<Vote<NodeId>>, SErr> {
-        self.meta(VOTE)
-    }
-
-    async fn save_committed(&mut self, c: Option<LogId<NodeId>>) -> Result<(), SErr> {
+    async fn save_committed(&mut self, c: Option<RaftLogId>) -> Result<(), io::Error> {
         self.put_meta(COMMITTED, &c)
     }
 
-    async fn read_committed(&mut self) -> Result<Option<LogId<NodeId>>, SErr> {
-        Ok(self.meta::<Option<LogId<NodeId>>>(COMMITTED)?.flatten())
+    async fn read_committed(&mut self) -> Result<Option<RaftLogId>, io::Error> {
+        Ok(self.meta::<Option<RaftLogId>>(COMMITTED)?.flatten())
     }
 
-    async fn append<I>(&mut self, entries: I, callback: LogFlushed<C>) -> Result<(), SErr>
+    async fn append<I>(&mut self, entries: I, callback: IOFlushed<C>) -> Result<(), io::Error>
     where
-        I: IntoIterator<Item = Entry<C>> + Send,
-        I::IntoIter: Send,
+        I: IntoIterator<Item = RaftEntry> + OptionalSend,
+        I::IntoIter: OptionalSend,
     {
         let res = (|| {
-            let tx = self.db.begin_write().map_err(io_write)?;
+            let tx = self.db.begin_write().map_err(io_err)?;
             {
-                let mut t = tx.open_table(LOG).map_err(io_write)?;
+                let mut t = tx.open_table(LOG).map_err(io_err)?;
                 for e in entries {
                     t.insert(e.log_id.index, enc(&e).as_slice())
-                        .map_err(io_write)?;
+                        .map_err(io_err)?;
                 }
             }
-            tx.commit().map_err(io_write)
+            tx.commit().map_err(io_err)
         })();
-        callback.log_io_completed(
-            res.as_ref()
-                .map(|_| ())
-                .map_err(|e| std::io::Error::other(e.to_string())),
-        );
+        callback.io_completed(res.as_ref().map(|_| ()).map_err(io_err));
         res
     }
 
-    async fn truncate(&mut self, log_id: LogId<NodeId>) -> Result<(), SErr> {
-        let tx = self.db.begin_write().map_err(io_write)?;
+    async fn truncate_after(&mut self, last: Option<RaftLogId>) -> Result<(), io::Error> {
+        let from = last.map_or(0, |l| l.index + 1);
+        let tx = self.db.begin_write().map_err(io_err)?;
         {
-            let mut t = tx.open_table(LOG).map_err(io_write)?;
-            t.retain_in(log_id.index.., |_, _| false)
-                .map_err(io_write)?;
+            let mut t = tx.open_table(LOG).map_err(io_err)?;
+            t.retain_in(from.., |_, _| false).map_err(io_err)?;
         }
-        tx.commit().map_err(io_write)
+        tx.commit().map_err(io_err)
     }
 
-    async fn purge(&mut self, log_id: LogId<NodeId>) -> Result<(), SErr> {
-        let tx = self.db.begin_write().map_err(io_write)?;
+    async fn purge(&mut self, log_id: RaftLogId) -> Result<(), io::Error> {
+        let tx = self.db.begin_write().map_err(io_err)?;
         {
-            let mut t = tx.open_table(LOG).map_err(io_write)?;
+            let mut t = tx.open_table(LOG).map_err(io_err)?;
             t.retain_in(..=log_id.index, |_, _| false)
-                .map_err(io_write)?;
+                .map_err(io_err)?;
             tx.open_table(LOG_META)
-                .map_err(io_write)?
+                .map_err(io_err)?
                 .insert(PURGED, enc(&Some(log_id)).as_slice())
-                .map_err(io_write)?;
+                .map_err(io_err)?;
         }
-        tx.commit().map_err(io_write)
+        tx.commit().map_err(io_err)
     }
 }
 
@@ -356,9 +369,11 @@ impl RaftLogStorage<C> for LogStore {
 // State machine: the state database
 // ---------------------------------------------------------------------------
 
+/// A snapshot on disk. `meta` keeps the 0.9 layout (openraft 0.10 still
+/// writes an empty snapshot id in its place), so either version reads it.
 #[derive(Serialize, Deserialize)]
 struct StoredSnapshot {
-    meta: SnapshotMeta<NodeId, Replica>,
+    meta: Meta,
     data: Vec<u8>,
 }
 
@@ -369,24 +384,24 @@ pub struct StateMachine {
     dir: PathBuf,
 }
 
-type Applied = (Option<LogId<NodeId>>, StoredMembership<NodeId, Replica>);
+type Applied = (Option<RaftLogId>, Stored);
 
-fn read_applied(db: &Database) -> Result<Applied, SErr> {
-    let tx = db.begin_read().map_err(io_read)?;
+fn read_applied(db: &Database) -> Result<Applied, io::Error> {
+    let tx = db.begin_read().map_err(io_err)?;
     applied_in(&tx)
 }
 
-fn applied_in(tx: &redb::ReadTransaction) -> Result<Applied, SErr> {
+fn applied_in(tx: &redb::ReadTransaction) -> Result<Applied, io::Error> {
     let t = match tx.open_table(SM_META) {
         Ok(t) => t,
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Default::default()),
-        Err(e) => return Err(io_read(e)),
+        Err(e) => return Err(io_err(e)),
     };
-    let applied = match t.get(APPLIED).map_err(io_read)? {
+    let applied = match t.get(APPLIED).map_err(io_err)? {
         Some(v) => dec(v.value())?,
         None => None,
     };
-    let membership = match t.get(MEMBERSHIP).map_err(io_read)? {
+    let membership = match t.get(MEMBERSHIP).map_err(io_err)? {
         Some(v) => dec(v.value())?,
         None => StoredMembership::default(),
     };
@@ -401,147 +416,150 @@ impl StateMachine {
         }
     }
 
-    fn save_snapshot(&self, s: &StoredSnapshot) -> Result<(), SErr> {
+    fn save_snapshot(&self, s: &StoredSnapshot) -> Result<(), io::Error> {
         let path = self.dir.join(SNAPSHOT_FILE);
         let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, enc(s)).map_err(io_write)?;
-        std::fs::rename(&tmp, &path).map_err(io_write)
+        std::fs::write(&tmp, enc(s))?;
+        std::fs::rename(&tmp, &path)
     }
 
-    fn build(&self) -> Result<Snapshot<C>, SErr> {
-        let tx = self.db.begin_read().map_err(io_read)?;
+    fn build(&self) -> Result<RaftSnapshot, io::Error> {
+        let tx = self.db.begin_read().map_err(io_err)?;
         let (applied, membership) = applied_in(&tx)?;
-        let dump = store::dump(&tx).map_err(io_read)?;
+        let dump = store::dump(&tx).map_err(io_err)?;
         drop(tx);
         let data = enc(&dump);
         let meta = SnapshotMeta {
             last_log_id: applied,
             last_membership: membership,
-            snapshot_id: format!(
-                "{}-{}",
-                applied.map(|l| l.index).unwrap_or(0),
-                crate::state::now_unix()
-            ),
         };
         let stored = StoredSnapshot { meta, data };
         self.save_snapshot(&stored)?;
         Ok(Snapshot {
             meta: stored.meta,
-            snapshot: Box::new(Cursor::new(stored.data)),
+            snapshot: Cursor::new(stored.data),
         })
     }
 }
 
 impl RaftSnapshotBuilder<C> for StateMachine {
-    async fn build_snapshot(&mut self) -> Result<Snapshot<C>, SErr> {
+    type SnapshotData = SnapshotData;
+
+    async fn build_snapshot(&mut self) -> Result<RaftSnapshot, io::Error> {
         let this = self.clone();
         tokio::task::spawn_blocking(move || this.build())
             .await
-            .map_err(io_read)?
+            .map_err(io_err)?
     }
 }
 
 impl RaftStateMachine<C> for StateMachine {
+    type SnapshotData = SnapshotData;
     type SnapshotBuilder = Self;
 
-    async fn applied_state(&mut self) -> Result<Applied, SErr> {
+    async fn applied_state(&mut self) -> Result<Applied, io::Error> {
         read_applied(&self.db)
     }
 
-    async fn apply<I>(&mut self, entries: I) -> Result<Vec<()>, SErr>
+    async fn apply<Strm>(&mut self, mut entries: Strm) -> Result<(), io::Error>
     where
-        I: IntoIterator<Item = Entry<C>> + Send,
-        I::IntoIter: Send,
+        Strm: futures::Stream<Item = Result<EntryResponder<C>, io::Error>> + Unpin + OptionalSend,
     {
-        let tx = self.db.begin_write().map_err(io_write)?;
-        let mut out = Vec::new();
+        // One transaction per call; the answers go out once it commits.
+        let tx = self.db.begin_write().map_err(io_err)?;
+        let mut responders = Vec::new();
         {
-            let mut meta = tx.open_table(SM_META).map_err(io_write)?;
+            let mut meta = tx.open_table(SM_META).map_err(io_err)?;
             let mut last = None;
             let mut membership = None;
-            for e in entries {
+            while let Some((e, responder)) = entries.try_next().await? {
                 match e.payload {
                     EntryPayload::Blank => {}
-                    EntryPayload::Normal(req) => store::apply_ops(&tx, &req.0).map_err(|err| {
-                        SErr::from(StorageIOError::apply(
-                            e.log_id,
-                            AnyError::error(format!("{err:#}")),
-                        ))
-                    })?,
+                    EntryPayload::Normal(req) => store::apply_ops(&tx, &req.0)
+                        .map_err(|err| io_err(format!("apply {}: {err:#}", e.log_id)))?,
                     EntryPayload::Membership(m) => {
-                        membership = Some(StoredMembership::new(Some(e.log_id), m));
+                        membership = Some(StoredMembership::new(Some(e.log_id.clone()), m));
                     }
                 }
                 last = Some(e.log_id);
-                out.push(());
+                responders.push(responder);
             }
             if let Some(m) = membership {
                 meta.insert(MEMBERSHIP, enc(&m).as_slice())
-                    .map_err(io_write)?;
+                    .map_err(io_err)?;
             }
             if last.is_some() {
                 meta.insert(APPLIED, enc(&last).as_slice())
-                    .map_err(io_write)?;
+                    .map_err(io_err)?;
             }
         }
-        tx.commit().map_err(io_write)?;
-        Ok(out)
+        tx.commit().map_err(io_err)?;
+        for r in responders.into_iter().flatten() {
+            r.send(());
+        }
+        Ok(())
     }
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
         self.clone()
     }
 
-    async fn begin_receiving_snapshot(&mut self) -> Result<Box<Cursor<Vec<u8>>>, SErr> {
-        Ok(Box::new(Cursor::new(Vec::new())))
-    }
-
     async fn install_snapshot(
         &mut self,
-        meta: &SnapshotMeta<NodeId, Replica>,
-        snapshot: Box<Cursor<Vec<u8>>>,
-    ) -> Result<(), SErr> {
+        meta: &Meta,
+        snapshot: SnapshotData,
+    ) -> Result<(), io::Error> {
         let data = snapshot.into_inner();
         let dump: store::Dump = dec(&data)?;
         let this = self.clone();
         let m = meta.clone();
-        tokio::task::spawn_blocking(move || -> Result<(), SErr> {
-            let tx = this.db.begin_write().map_err(io_write)?;
-            store::load_dump(&tx, &dump).map_err(io_write)?;
+        tokio::task::spawn_blocking(move || -> Result<(), io::Error> {
+            let tx = this.db.begin_write().map_err(io_err)?;
+            store::load_dump(&tx, &dump).map_err(io_err)?;
             {
-                let mut t = tx.open_table(SM_META).map_err(io_write)?;
+                let mut t = tx.open_table(SM_META).map_err(io_err)?;
                 t.insert(APPLIED, enc(&m.last_log_id).as_slice())
-                    .map_err(io_write)?;
+                    .map_err(io_err)?;
                 t.insert(MEMBERSHIP, enc(&m.last_membership).as_slice())
-                    .map_err(io_write)?;
+                    .map_err(io_err)?;
             }
-            tx.commit().map_err(io_write)?;
+            tx.commit().map_err(io_err)?;
             this.save_snapshot(&StoredSnapshot {
                 meta: m.clone(),
                 data,
             })?;
             info!(
-                index = m.last_log_id.map(|l| l.index).unwrap_or(0),
+                index = m.last_log_id.as_ref().map(|l| l.index).unwrap_or(0),
                 "installed a snapshot of the control plane state"
             );
             Ok(())
         })
         .await
-        .map_err(io_write)?
+        .map_err(io_err)?
     }
 
-    async fn get_current_snapshot(&mut self) -> Result<Option<Snapshot<C>>, SErr> {
+    async fn get_current_snapshot(
+        &mut self,
+    ) -> Result<Option<RaftSnapshot>, io::Error> {
         let path = self.dir.join(SNAPSHOT_FILE);
         let bytes = match std::fs::read(&path) {
             Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(io_read(e)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
         };
         let s: StoredSnapshot = dec(&bytes)?;
         Ok(Some(Snapshot {
             meta: s.meta,
-            snapshot: Box::new(Cursor::new(s.data)),
+            snapshot: Cursor::new(s.data),
         }))
+    }
+}
+
+impl SnapshotReceiverFactory<C> for StateMachine {
+    type SnapshotReceiver = SnapshotData;
+
+    async fn begin_receiving_snapshot(&mut self) -> Result<SnapshotData, io::Error> {
+        Ok(Cursor::new(Vec::new()))
     }
 }
 
@@ -549,11 +567,20 @@ impl RaftStateMachine<C> for StateMachine {
 // Network: Raft over iroh
 // ---------------------------------------------------------------------------
 
+/// A vote request as 1.27 (openraft 0.9) sends it: no leadership transfer.
+/// Every replica sends and takes this form, so replicas of both versions
+/// elect leaders together during an upgrade.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoteV1 {
+    pub vote: RaftVote,
+    pub last_log_id: Option<RaftLogId>,
+}
+
 /// What one replica asks another on [`RAFT_ALPN`], one per stream.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum RaftReq {
     Append(AppendEntriesRequest<C>),
-    Vote(VoteRequest<NodeId>),
+    Vote(VoteV1),
     Snapshot(InstallSnapshotRequest<C>),
     /// A new replica with a replica ticket's secret.
     Join {
@@ -602,13 +629,22 @@ pub enum RaftReq {
         cache: Box<pumasi_proto::ha::ReadCache>,
         more: Box<pumasi_proto::ha::ReadMore>,
     },
+    // 1.28 from here (openraft 0.10). Older replicas cannot read these:
+    // a transfer goes only to a replica that runs 1.28.
+    /// From the leader: take over leadership.
+    TransferLeader(TransferLeaderRequest<C>),
+    /// A vote request of a leadership transfer, which voters grant even
+    /// while they still hear from the old leader.
+    VoteTransfer(VoteRequest<C>),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum RaftResp {
-    Append(Result<AppendEntriesResponse<NodeId>, RaftError<NodeId>>),
-    Vote(Result<VoteResponse<NodeId>, RaftError<NodeId>>),
-    Snapshot(Result<InstallSnapshotResponse<NodeId>, RaftError<NodeId, InstallSnapshotError>>),
+    /// `Ok` is the 0.9 layout; an error is text (openraft's error types
+    /// differ between versions).
+    Append(Result<AppendEntriesResponse<C>, String>),
+    Vote(Result<VoteResponse<C>, String>),
+    Snapshot(Result<InstallSnapshotResponse<C>, String>),
     Join(JoinReply),
     Tags(Vec<(String, BlobHash)>),
     /// Refused: not a replica, or not ready.
@@ -629,6 +665,8 @@ pub enum RaftResp {
         updated: bool,
         leader: Option<EndpointAddr>,
     },
+    // 1.28 from here.
+    TransferLeader(Result<TransferLeaderResponse<C>, String>),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -696,9 +734,9 @@ pub struct Peer {
 }
 
 impl RaftNetworkFactory<C> for Network {
-    type Network = Peer;
+    type Network = Adapter<C, Peer, SnapshotData>;
 
-    async fn new_client(&mut self, target: NodeId, node: &Replica) -> Peer {
+    async fn new_client(&mut self, target: NodeId, node: &Replica) -> Self::Network {
         Peer {
             endpoint: self.endpoint.clone(),
             target,
@@ -706,34 +744,21 @@ impl RaftNetworkFactory<C> for Network {
             conn: None,
             seen: self.seen.clone(),
         }
+        .into_v2()
     }
 }
 
-enum CallError {
-    Unreachable(anyhow::Error),
-    Network(anyhow::Error),
-}
-
-impl CallError {
-    fn rpc<E: std::error::Error>(self) -> RPCError<NodeId, Replica, E> {
-        match self {
-            CallError::Unreachable(e) => {
-                RPCError::Unreachable(Unreachable::new(&AnyError::error(format!("{e:#}"))))
-            }
-            CallError::Network(e) => {
-                RPCError::Network(NetworkError::new(&AnyError::error(format!("{e:#}"))))
-            }
-        }
-    }
+/// A failed call: unreachable, or reached and failed. Either way openraft
+/// tries again; a remote error is reported as unreachable, as openraft
+/// 0.10 asks.
+fn unreachable<E: std::error::Error>(e: impl std::fmt::Display) -> RPCError<C, E> {
+    RPCError::Unreachable(Unreachable::new(&AnyError::error(e.to_string())))
 }
 
 impl Peer {
-    async fn rpc(&mut self, req: RaftReq, ttl: Duration) -> Result<RaftResp, CallError> {
+    async fn rpc(&mut self, req: RaftReq, ttl: Duration) -> Result<RaftResp> {
         let Some(addr) = self.addr.clone() else {
-            return Err(CallError::Unreachable(anyhow::anyhow!(
-                "no address for replica {}",
-                self.target
-            )));
+            bail!("no address for replica {}", self.target);
         };
         let conn = match self.conn.take() {
             Some(c) if c.close_reason().is_none() => c,
@@ -742,8 +767,7 @@ impl Peer {
                 self.endpoint.connect(addr, RAFT_ALPN),
             )
             .await
-            .map_err(|_| CallError::Unreachable(anyhow::anyhow!("timed out connecting")))?
-            .map_err(|e| CallError::Unreachable(e.into()))?,
+            .map_err(|_| anyhow::anyhow!("timed out connecting"))??,
         };
         match tokio::time::timeout(ttl, call(&conn, &req)).await {
             Ok(Ok(resp)) => {
@@ -754,22 +778,21 @@ impl Peer {
                     .insert(self.target, Instant::now());
                 Ok(resp)
             }
-            Ok(Err(e)) => Err(CallError::Network(e)),
+            Ok(Err(e)) => Err(e),
             Err(_) => {
                 // Keep the connection: the answer was just slow.
                 self.conn = Some(conn);
-                Err(CallError::Network(anyhow::anyhow!("no answer in {ttl:?}")))
+                bail!("no answer in {ttl:?}")
             }
         }
     }
 }
 
-fn unexpected<E: std::error::Error>(r: RaftResp) -> RPCError<NodeId, Replica, E> {
-    let why = match r {
+fn unexpected(r: RaftResp) -> String {
+    match r {
         RaftResp::Refused(why) => why,
         other => format!("unexpected answer {other:?}"),
-    };
-    RPCError::Network(NetworkError::new(&AnyError::error(why)))
+    }
 }
 
 impl RaftNetwork<C> for Peer {
@@ -777,13 +800,11 @@ impl RaftNetwork<C> for Peer {
         &mut self,
         rpc: AppendEntriesRequest<C>,
         option: RPCOption,
-    ) -> Result<AppendEntriesResponse<NodeId>, RPCError<NodeId, Replica, RaftError<NodeId>>> {
+    ) -> Result<AppendEntriesResponse<C>, RPCError<C, RaftError<C>>> {
         match self.rpc(RaftReq::Append(rpc), option.hard_ttl()).await {
-            Ok(RaftResp::Append(r)) => {
-                r.map_err(|e| RPCError::RemoteError(RemoteError::new(self.target, e)))
-            }
-            Ok(other) => Err(unexpected(other)),
-            Err(e) => Err(e.rpc()),
+            Ok(RaftResp::Append(r)) => r.map_err(unreachable),
+            Ok(other) => Err(unreachable(unexpected(other))),
+            Err(e) => Err(unreachable(format!("{e:#}"))),
         }
     }
 
@@ -791,30 +812,44 @@ impl RaftNetwork<C> for Peer {
         &mut self,
         rpc: InstallSnapshotRequest<C>,
         option: RPCOption,
-    ) -> Result<
-        InstallSnapshotResponse<NodeId>,
-        RPCError<NodeId, Replica, RaftError<NodeId, InstallSnapshotError>>,
-    > {
+    ) -> Result<InstallSnapshotResponse<C>, RPCError<C, RaftError<C, InstallSnapshotError>>> {
         match self.rpc(RaftReq::Snapshot(rpc), option.hard_ttl()).await {
-            Ok(RaftResp::Snapshot(r)) => {
-                r.map_err(|e| RPCError::RemoteError(RemoteError::new(self.target, e)))
-            }
-            Ok(other) => Err(unexpected(other)),
-            Err(e) => Err(e.rpc()),
+            Ok(RaftResp::Snapshot(r)) => r.map_err(unreachable),
+            Ok(other) => Err(unreachable(unexpected(other))),
+            Err(e) => Err(unreachable(format!("{e:#}"))),
         }
     }
 
     async fn vote(
         &mut self,
-        rpc: VoteRequest<NodeId>,
+        rpc: VoteRequest<C>,
         option: RPCOption,
-    ) -> Result<VoteResponse<NodeId>, RPCError<NodeId, Replica, RaftError<NodeId>>> {
-        match self.rpc(RaftReq::Vote(rpc), option.hard_ttl()).await {
-            Ok(RaftResp::Vote(r)) => {
-                r.map_err(|e| RPCError::RemoteError(RemoteError::new(self.target, e)))
-            }
-            Ok(other) => Err(unexpected(other)),
-            Err(e) => Err(e.rpc()),
+    ) -> Result<VoteResponse<C>, RPCError<C, RaftError<C>>> {
+        let req = match rpc.leadership_transfer_from {
+            Some(_) => RaftReq::VoteTransfer(rpc),
+            None => RaftReq::Vote(VoteV1 {
+                vote: rpc.vote,
+                last_log_id: rpc.last_log_id,
+            }),
+        };
+        match self.rpc(req, option.hard_ttl()).await {
+            Ok(RaftResp::Vote(r)) => r.map_err(unreachable),
+            Ok(other) => Err(unreachable(unexpected(other))),
+            Err(e) => Err(unreachable(format!("{e:#}"))),
+        }
+    }
+
+    async fn transfer_leader(
+        &mut self,
+        req: TransferLeaderRequest<C>,
+        option: RPCOption,
+    ) -> Result<TransferLeaderResponse<C>, RPCError<C>> {
+        match self.rpc(RaftReq::TransferLeader(req), option.hard_ttl()).await {
+            Ok(RaftResp::TransferLeader(r)) => r.map_err(unreachable),
+            Ok(other) => Err(unreachable(unexpected(other))),
+            Err(e) => Err(unreachable(format!(
+                "{e:#} (a replica older than 1.28 cannot take over leadership)"
+            ))),
         }
     }
 }
@@ -833,7 +868,7 @@ pub struct Reads {
 
 /// This replica's Raft node and what goes with it.
 pub struct Ha {
-    pub raft: Raft<C>,
+    pub raft: RaftNode,
     pub id: NodeId,
     pub endpoint: Endpoint,
     dir: PathBuf,
@@ -865,7 +900,7 @@ impl Ha {
             endpoint: endpoint.clone(),
             seen: seen.clone(),
         };
-        let raft = Raft::new(id, raft_config()?, network, log, sm)
+        let raft = RaftNode::new(id, raft_config()?, network, log, sm)
             .await
             .map_err(|e| anyhow::anyhow!("start raft: {e}"))?;
         let join_peers = match std::fs::read_to_string(dir.join(JOIN_PEERS_FILE)) {
@@ -912,20 +947,20 @@ impl Ha {
         Ok(())
     }
 
-    pub fn metrics(&self) -> RaftMetrics<NodeId, Replica> {
-        self.raft.metrics().borrow().clone()
+    pub fn metrics(&self) -> RaftMetrics<C> {
+        self.raft.metrics().borrow_watched().clone()
     }
 
     pub fn is_leader(&self) -> bool {
         let m = self.raft.metrics();
-        let m = m.borrow();
+        let m = m.borrow_watched();
         m.state == ServerState::Leader && m.current_leader == Some(self.id)
     }
 
     /// Every replica in the membership, with its address.
     pub fn members(&self) -> Vec<(NodeId, Replica)> {
         let m = self.raft.metrics();
-        let m = m.borrow();
+        let m = m.borrow_watched();
         m.membership_config
             .membership()
             .nodes()
@@ -949,7 +984,7 @@ impl Ha {
     }
 
     pub fn leader_addr(&self) -> Option<EndpointAddr> {
-        let leader = self.raft.metrics().borrow().current_leader?;
+        let leader = self.raft.metrics().borrow_watched().current_leader?;
         if leader == self.id {
             return Some(self.endpoint.addr());
         }
@@ -1010,8 +1045,8 @@ impl Ha {
             leader: self.endpoint.id().to_string(),
             term: m.current_term,
             committed: m.last_log_index,
-            applied: m.last_applied.map(|l| l.index),
-            snapshot: m.snapshot.map(|l| l.index),
+            applied: m.last_applied.as_ref().map(|l| l.index),
+            snapshot: m.snapshot.as_ref().map(|l| l.index),
             replicas,
         }
     }
@@ -1042,25 +1077,43 @@ impl Ha {
     /// so a new replica starts from the snapshot (needed right after
     /// replication is turned on: the state from before is in no entry).
     pub async fn compact(&self) -> Result<()> {
-        let applied = self.metrics().last_applied.map(|l| l.index).unwrap_or(0);
-        self.raft
-            .trigger()
-            .snapshot()
-            .await
-            .map_err(|e| anyhow::anyhow!("snapshot: {e}"))?;
+        let applied = self.metrics().last_applied.as_ref().map(|l| l.index).unwrap_or(0);
         let mut m = self.raft.metrics();
-        tokio::time::timeout(Duration::from_secs(60), async {
-            loop {
-                if m.borrow().snapshot.is_some_and(|s| s.index >= applied) {
-                    break;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        // openraft ignores the trigger while a snapshot is being built (one
+        // can start on its own right after replication is turned on), and
+        // that one may end before `applied`: ask again until one covers it.
+        loop {
+            self.raft
+                .trigger()
+                .snapshot()
+                .await
+                .map_err(|e| anyhow::anyhow!("snapshot: {e}"))?;
+            let until = (tokio::time::Instant::now() + Duration::from_secs(3)).min(deadline);
+            let covered = tokio::time::timeout_at(until, async {
+                loop {
+                    if m.borrow_watched()
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|s| s.index >= applied)
+                    {
+                        return true;
+                    }
+                    if m.changed().await.is_err() {
+                        return false;
+                    }
                 }
-                if m.changed().await.is_err() {
-                    break;
+            })
+            .await;
+            match covered {
+                Ok(true) => break,
+                Ok(false) => bail!("raft stopped while taking a snapshot"),
+                Err(_) if tokio::time::Instant::now() >= deadline => {
+                    bail!("timed out taking a snapshot")
                 }
+                Err(_) => {}
             }
-        })
-        .await
-        .context("timed out taking a snapshot")?;
+        }
         self.raft
             .trigger()
             .purge_log(applied)
@@ -1180,13 +1233,14 @@ impl Ha {
     async fn change_membership(
         &self,
         change: ChangeMembers<NodeId, Replica>,
-    ) -> std::result::Result<(), RaftError<NodeId, ClientWriteError<NodeId, Replica>>> {
+    ) -> std::result::Result<(), RaftError<C, ClientWriteError<C>>> {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             match self.raft.change_membership(change.clone(), false).await {
                 Ok(_) => return Ok(()),
                 Err(RaftError::APIError(ClientWriteError::ChangeMembershipError(
-                    ChangeMembershipError::InProgress(e),
+                    e @ (ChangeMembershipError::InProgress(_)
+                    | ChangeMembershipError::UncommittedLeaderLog(_)),
                 ))) if Instant::now() < deadline => {
                     debug!("waiting for a membership change to finish: {e}");
                     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1242,9 +1296,34 @@ impl Ha {
             return RaftResp::Refused("not a replica of this cluster".into());
         }
         match req {
-            RaftReq::Append(r) => RaftResp::Append(self.raft.append_entries(r).await),
-            RaftReq::Vote(r) => RaftResp::Vote(self.raft.vote(r).await),
-            RaftReq::Snapshot(r) => RaftResp::Snapshot(self.raft.install_snapshot(r).await),
+            RaftReq::Append(r) => RaftResp::Append(
+                self.raft
+                    .append_entries(r)
+                    .await
+                    .map(AppendEntriesResponse::from)
+                    .map_err(|e| e.to_string()),
+            ),
+            RaftReq::Vote(v) => RaftResp::Vote(
+                self.raft
+                    .vote(VoteRequest::new(v.vote, v.last_log_id))
+                    .await
+                    .map_err(|e| e.to_string()),
+            ),
+            RaftReq::VoteTransfer(r) => {
+                RaftResp::Vote(self.raft.vote(r).await.map_err(|e| e.to_string()))
+            }
+            RaftReq::Snapshot(r) => RaftResp::Snapshot(
+                self.raft
+                    .install_snapshot(r)
+                    .await
+                    .map_err(|e| e.to_string()),
+            ),
+            RaftReq::TransferLeader(r) => RaftResp::TransferLeader(
+                self.raft
+                    .handle_transfer_leader(r)
+                    .await
+                    .map_err(|e| e.to_string()),
+            ),
             RaftReq::Tags => match tags.list().await {
                 Ok(t) => RaftResp::Tags(t),
                 Err(e) => RaftResp::Refused(format!("{e:#}")),
@@ -1658,6 +1737,84 @@ impl Ha {
         }
     }
 
+    /// The replica a leadership transfer should go to (1.28): the one named
+    /// by `to` (endpoint id or prefix), or else the voting follower with
+    /// the most of the log that answered lately.
+    pub fn transfer_target(&self, to: Option<&str>) -> Result<(NodeId, EndpointAddr)> {
+        anyhow::ensure!(self.is_leader(), "this replica does not lead");
+        let m = self.metrics();
+        let voters: BTreeSet<NodeId> = m.membership_config.membership().voter_ids().collect();
+        let seen = self.seen.lock().unwrap().clone();
+        let mut candidates: Vec<(NodeId, EndpointAddr, u64, bool)> = self
+            .members()
+            .into_iter()
+            .filter(|(id, _)| *id != self.id && voters.contains(id))
+            .filter_map(|(id, n)| {
+                let matched = m
+                    .replication
+                    .as_ref()
+                    .and_then(|r| r.get(&id).cloned().flatten())
+                    .map_or(0, |l| l.index);
+                let up = seen
+                    .get(&id)
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(3));
+                Some((id, n.addr?, matched, up))
+            })
+            .collect();
+        if let Some(prefix) = to.map(str::trim).filter(|p| !p.is_empty()) {
+            candidates.retain(|(_, a, _, _)| a.id.to_string().starts_with(prefix));
+            match candidates.as_slice() {
+                [] => bail!("no other voting replica {prefix}"),
+                [(_, _, _, false)] => bail!("replica {prefix} does not answer"),
+                [(id, addr, _, true)] => return Ok((*id, addr.clone())),
+                _ => bail!("{prefix} matches more than one replica"),
+            }
+        }
+        candidates
+            .into_iter()
+            .filter(|c| c.3)
+            .max_by_key(|c| c.2)
+            .map(|(id, addr, _, _)| (id, addr))
+            .context("no other voting replica answers to take over")
+    }
+
+    /// Hands leadership to replica `id` and waits until another replica
+    /// leads (1.28, openraft 0.10's leadership transfer). Returns the new
+    /// leader's address. A replica older than 1.28 cannot take over: the
+    /// transfer then times out and this replica keeps leading.
+    pub async fn transfer_to(&self, id: NodeId) -> Result<Option<EndpointAddr>> {
+        self.raft
+            .trigger()
+            .transfer_leader(id)
+            .await
+            .map_err(|e| anyhow::anyhow!("transfer leadership: {e}"))?;
+        let mut m = self.raft.metrics();
+        let done = tokio::time::timeout(TRANSFER_TIMEOUT, async {
+            loop {
+                {
+                    let now = m.borrow_watched();
+                    if now.current_leader.is_some_and(|l| l != self.id)
+                        && now.state != ServerState::Leader
+                    {
+                        return true;
+                    }
+                }
+                if m.changed().await.is_err() {
+                    return false;
+                }
+            }
+        })
+        .await;
+        match done {
+            Ok(true) => Ok(self.leader_addr()),
+            Ok(false) => bail!("raft stopped during the transfer"),
+            Err(_) => bail!(
+                "no other replica took over within {}s (is it older than 1.28?)",
+                TRANSFER_TIMEOUT.as_secs()
+            ),
+        }
+    }
+
     /// Whether this replica is caught up with a leader it knows, or leads.
     pub fn in_step(&self) -> bool {
         let m = self.metrics();
@@ -1668,7 +1825,7 @@ impl Ha {
             return m.state == ServerState::Leader;
         }
         // Follows a leader and has applied (nearly) all of its log.
-        m.last_applied.map(|l| l.index) >= m.last_log_index.map(|i| i.saturating_sub(64))
+        m.last_applied.as_ref().map(|l| l.index) >= m.last_log_index.map(|i| i.saturating_sub(64))
     }
 }
 
@@ -1881,25 +2038,40 @@ pub mod mirror {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openraft::{CommittedLeaderId, EntryPayload};
+    use openraft::{LogId, vote::leader_id_adv::CommittedLeaderId};
 
-    fn entry(index: u64, leader: NodeId) -> Entry<C> {
-        Entry {
-            log_id: LogId::new(CommittedLeaderId::new(3, leader), index),
+    fn log_id(index: u64, leader: NodeId) -> RaftLogId {
+        LogId::new(
+            CommittedLeaderId {
+                term: 3,
+                node_id: leader,
+            },
+            index,
+        )
+    }
+
+    fn entry(index: u64, leader: NodeId) -> RaftEntry {
+        openraft::Entry {
+            log_id: log_id(index, leader),
             payload: EntryPayload::Blank,
         }
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pumasi-ha-{name}-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
     /// The purge point comes back as written, whatever the leader's node
     /// id (an id read as the index made restarts fail, 1.13).
     #[tokio::test]
     async fn the_purge_point_survives_a_restart() {
-        let dir = std::env::temp_dir().join(format!(
-            "pumasi-ha-purge-{}-{}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = temp("purge");
         let path = dir.join(RAFT_DB);
         // A real node id: the first 8 bytes of an endpoint id.
         let leader: NodeId = 31_975_955_732_986_110;
@@ -1913,20 +2085,353 @@ mod tests {
                 }
             }
             tx.commit().unwrap();
-            log.purge(entry(2, leader).log_id).await.unwrap();
+            log.purge(log_id(2, leader)).await.unwrap();
         }
         let mut log = LogStore::open(&path).unwrap();
         let st = log.get_log_state().await.unwrap();
-        assert_eq!(st.last_purged_log_id, Some(entry(2, leader).log_id));
-        assert_eq!(st.last_log_id, Some(entry(5, leader).log_id));
+        assert_eq!(st.last_purged_log_id, Some(log_id(2, leader)));
+        assert_eq!(st.last_log_id, Some(log_id(5, leader)));
         let rest = log.try_get_log_entries(3..=5).await.unwrap();
         assert_eq!(rest.len(), 3);
+        // Truncating after 3 keeps 3.
+        log.truncate_after(Some(log_id(3, leader))).await.unwrap();
+        assert_eq!(
+            log.get_log_state().await.unwrap().last_log_id,
+            Some(log_id(3, leader))
+        );
         // Purged up to the last entry: the purge point is the last log id.
-        log.purge(entry(5, leader).log_id).await.unwrap();
+        log.purge(log_id(3, leader)).await.unwrap();
         let st = log.get_log_state().await.unwrap();
-        assert_eq!(st.last_log_id, Some(entry(5, leader).log_id));
-        assert_eq!(st.last_purged_log_id, Some(entry(5, leader).log_id));
+        assert_eq!(st.last_log_id, Some(log_id(3, leader)));
+        assert_eq!(st.last_purged_log_id, Some(log_id(3, leader)));
         drop(log);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 1.27's Raft types: openraft 0.9 with the same application types.
+    mod old {
+        use super::super::{Replica, Request};
+        use iroh::EndpointAddr;
+        use pumasi_proto::Secret;
+        use serde::{Deserialize, Serialize};
+        use std::io::Cursor;
+
+        openraft09::declare_raft_types!(
+            pub Old:
+                D = Request,
+                R = (),
+                NodeId = u64,
+                Node = Replica,
+        );
+        pub type N = u64;
+
+        /// [`super::super::RaftReq`] as 1.27 has it, up to the variants
+        /// 1.28 added.
+        #[allow(dead_code)]
+        #[derive(Debug, Serialize, Deserialize)]
+        pub enum RaftReq {
+            Append(openraft09::raft::AppendEntriesRequest<Old>),
+            Vote(openraft09::raft::VoteRequest<N>),
+            Snapshot(openraft09::raft::InstallSnapshotRequest<Old>),
+            Join { secret: Secret, addr: EndpointAddr },
+            Tags,
+            Mirror,
+            Releases,
+            ReleaseChunk { sha256: [u8; 32], offset: u64 },
+            Reads(Box<pumasi_proto::ha::ReadCache>),
+            Version,
+            Turn { version: String },
+        }
+
+        #[allow(dead_code)]
+        #[derive(Debug, Serialize, Deserialize)]
+        pub enum RaftResp {
+            Append(
+                Result<
+                    openraft09::raft::AppendEntriesResponse<N>,
+                    openraft09::error::RaftError<N>,
+                >,
+            ),
+            Vote(Result<openraft09::raft::VoteResponse<N>, openraft09::error::RaftError<N>>),
+            Snapshot(
+                Result<
+                    openraft09::raft::InstallSnapshotResponse<N>,
+                    openraft09::error::RaftError<N, openraft09::error::InstallSnapshotError>,
+                >,
+            ),
+        }
+
+        #[derive(Serialize, Deserialize)]
+        pub struct StoredSnapshot {
+            pub meta: openraft09::SnapshotMeta<N, Replica>,
+            pub data: Vec<u8>,
+        }
+    }
+
+    fn old_log_id(index: u64, leader: u64) -> openraft09::LogId<u64> {
+        openraft09::LogId::new(openraft09::CommittedLeaderId::new(3, leader), index)
+    }
+
+    fn old_vote(leader: u64) -> openraft09::Vote<u64> {
+        let mut v = openraft09::Vote::new(3, leader);
+        v.commit();
+        v
+    }
+
+    fn members() -> (BTreeSet<u64>, BTreeMap<u64, Replica>) {
+        let key = iroh::SecretKey::from_bytes(&[7; 32]);
+        let addr = EndpointAddr::new(key.public())
+            .with_ip_addr("192.0.2.1:4433".parse().unwrap());
+        let mut nodes = BTreeMap::new();
+        nodes.insert(1, Replica { addr: Some(addr) });
+        nodes.insert(2, Replica::default());
+        (BTreeSet::from([1, 2]), nodes)
+    }
+
+    fn old_entries() -> Vec<openraft09::Entry<old::Old>> {
+        let (voters, nodes) = members();
+        vec![
+            openraft09::Entry {
+                log_id: old_log_id(5, 1),
+                payload: openraft09::EntryPayload::Blank,
+            },
+            openraft09::Entry {
+                log_id: old_log_id(6, 1),
+                payload: openraft09::EntryPayload::Normal(Request(vec![Op::Del {
+                    table: 3,
+                    key: b"j1".to_vec(),
+                }])),
+            },
+            openraft09::Entry {
+                log_id: old_log_id(7, 1),
+                payload: openraft09::EntryPayload::Membership(openraft09::Membership::new(
+                    vec![voters],
+                    nodes,
+                )),
+            },
+        ]
+    }
+
+    fn roundtrip<A: Serialize, B: serde::de::DeserializeOwned>(a: &A) -> B {
+        postcard::from_bytes(&postcard::to_stdvec(a).unwrap()).unwrap()
+    }
+
+    /// Every Raft message and answer a 1.27 replica sends reads in 1.28,
+    /// and the other way round, so a rolling upgrade keeps one cluster.
+    #[test]
+    fn raft_messages_cross_versions() {
+        // AppendEntries, 1.27 -> 1.28.
+        let old = old::RaftReq::Append(openraft09::raft::AppendEntriesRequest {
+            vote: old_vote(1),
+            prev_log_id: Some(old_log_id(4, 1)),
+            entries: old_entries(),
+            leader_commit: Some(old_log_id(4, 1)),
+        });
+        let RaftReq::Append(new) = roundtrip(&old) else {
+            panic!("not an append")
+        };
+        assert_eq!(new.vote.leader_id.term, 3);
+        assert!(new.vote.committed);
+        assert_eq!(new.prev_log_id, Some(log_id(4, 1)));
+        assert_eq!(new.entries.len(), 3);
+        assert!(matches!(&new.entries[1].payload, EntryPayload::Normal(r) if r.0.len() == 1));
+        let EntryPayload::Membership(m) = &new.entries[2].payload else {
+            panic!("not a membership")
+        };
+        assert_eq!(m.voter_ids().collect::<Vec<_>>(), vec![1, 2]);
+        assert!(m.get_node(&1).unwrap().addr.is_some());
+        // ... and back, 1.28 -> 1.27.
+        let old: old::RaftReq = roundtrip(&RaftReq::Append(new));
+        let old::RaftReq::Append(back) = old else {
+            panic!("not an append")
+        };
+        assert_eq!(format!("{:?}", back.entries), format!("{:?}", old_entries()));
+        assert_eq!(back.vote, old_vote(1));
+
+        // Votes both ways.
+        let old = old::RaftReq::Vote(openraft09::raft::VoteRequest::new(
+            openraft09::Vote::new(4, 2),
+            Some(old_log_id(7, 1)),
+        ));
+        let RaftReq::Vote(v) = roundtrip(&old) else {
+            panic!("not a vote")
+        };
+        assert_eq!(v.vote.leader_id.node_id, 2);
+        assert_eq!(v.last_log_id, Some(log_id(7, 1)));
+        let old::RaftReq::Vote(back) = roundtrip(&RaftReq::Vote(v)) else {
+            panic!("not a vote")
+        };
+        assert_eq!(back.vote, openraft09::Vote::new(4, 2));
+
+        // The answers.
+        let old = old::RaftResp::Vote(Ok(openraft09::raft::VoteResponse {
+            vote: openraft09::Vote::new(4, 2),
+            vote_granted: true,
+            last_log_id: Some(old_log_id(7, 1)),
+        }));
+        let RaftResp::Vote(Ok(r)) = roundtrip(&old) else {
+            panic!("not a vote answer")
+        };
+        assert!(r.vote_granted);
+        let old::RaftResp::Vote(Ok(back)) = roundtrip(&RaftResp::Vote(Ok(r))) else {
+            panic!("not a vote answer")
+        };
+        assert_eq!(back.last_log_id, Some(old_log_id(7, 1)));
+        let answers = || {
+            [
+                (openraft09::raft::AppendEntriesResponse::Success, "Success"),
+                (openraft09::raft::AppendEntriesResponse::Conflict, "Conflict"),
+                (
+                    openraft09::raft::AppendEntriesResponse::PartialSuccess(Some(old_log_id(
+                        6, 1,
+                    ))),
+                    "PartialSuccess",
+                ),
+                (
+                    openraft09::raft::AppendEntriesResponse::HigherVote(old_vote(9)),
+                    "HigherVote",
+                ),
+            ]
+        };
+        for ((old, want), (again, _)) in answers().into_iter().zip(answers()) {
+            let RaftResp::Append(Ok(new)) = roundtrip(&old::RaftResp::Append(Ok(again)))
+            else {
+                panic!("not an append answer")
+            };
+            assert!(format!("{new:?}").starts_with(want), "{new:?}");
+            let old::RaftResp::Append(Ok(back)) = roundtrip(&RaftResp::Append(Ok(new))) else {
+                panic!("not an append answer")
+            };
+            assert_eq!(back, old);
+        }
+
+        // Snapshot chunks and their answer.
+        let (voters, nodes) = members();
+        let old = old::RaftReq::Snapshot(openraft09::raft::InstallSnapshotRequest {
+            vote: old_vote(1),
+            meta: openraft09::SnapshotMeta {
+                last_log_id: Some(old_log_id(7, 1)),
+                last_membership: openraft09::StoredMembership::new(
+                    Some(old_log_id(7, 1)),
+                    openraft09::Membership::new(vec![voters], nodes),
+                ),
+                snapshot_id: "7-1700000000".into(),
+            },
+            offset: 4096,
+            data: vec![1, 2, 3],
+            done: true,
+        });
+        let RaftReq::Snapshot(new) = roundtrip(&old) else {
+            panic!("not a snapshot chunk")
+        };
+        assert_eq!(new.meta.snapshot_id, "7-1700000000");
+        assert_eq!((new.offset, new.done, new.data.len()), (4096, true, 3));
+        let old::RaftReq::Snapshot(back) = roundtrip(&RaftReq::Snapshot(new)) else {
+            panic!("not a snapshot chunk")
+        };
+        assert_eq!(back.meta.snapshot_id, "7-1700000000");
+        let old = old::RaftResp::Snapshot(Ok(openraft09::raft::InstallSnapshotResponse {
+            vote: old_vote(1),
+        }));
+        let RaftResp::Snapshot(Ok(r)) = roundtrip(&old) else {
+            panic!("not a snapshot answer")
+        };
+        assert!(r.vote.committed);
+
+        // 1.27 replicas still read the requests they know after 1.28
+        // added variants.
+        let old::RaftReq::Turn { version } = roundtrip(&RaftReq::Turn {
+            version: "1.28.0".into(),
+        }) else {
+            panic!("not a turn")
+        };
+        assert_eq!(version, "1.28.0");
+    }
+
+    /// A replica's log, vote and state written by 1.27 open in 1.28 as
+    /// they are: nothing to move over on first start.
+    #[tokio::test]
+    async fn stored_state_from_1_27_opens() {
+        let dir = temp("from127");
+        let (voters, nodes) = members();
+        let old_membership = openraft09::StoredMembership::<u64, Replica>::new(
+            Some(old_log_id(7, 1)),
+            openraft09::Membership::new(vec![voters], nodes),
+        );
+        // The log store, as 1.27 wrote it.
+        {
+            let db = Database::create(dir.join(RAFT_DB)).unwrap();
+            let tx = db.begin_write().unwrap();
+            {
+                let mut t = tx.open_table(LOG).unwrap();
+                for e in old_entries() {
+                    t.insert(e.log_id.index, enc(&e).as_slice()).unwrap();
+                }
+                let mut m = tx.open_table(LOG_META).unwrap();
+                m.insert(VOTE, enc(&old_vote(1)).as_slice()).unwrap();
+                m.insert(COMMITTED, enc(&Some(old_log_id(7, 1))).as_slice())
+                    .unwrap();
+                m.insert(PURGED, enc(&Some(old_log_id(4, 1))).as_slice())
+                    .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        // The state database's applied log id and membership, and a
+        // snapshot file.
+        let state = Arc::new(Database::create(dir.join("state.redb")).unwrap());
+        {
+            let tx = state.begin_write().unwrap();
+            {
+                let mut t = tx.open_table(SM_META).unwrap();
+                t.insert(APPLIED, enc(&Some(old_log_id(7, 1))).as_slice())
+                    .unwrap();
+                t.insert(MEMBERSHIP, enc(&old_membership).as_slice())
+                    .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let dump = {
+            let tx = state.begin_read().unwrap();
+            store::dump(&tx).unwrap()
+        };
+        std::fs::write(
+            dir.join(SNAPSHOT_FILE),
+            enc(&old::StoredSnapshot {
+                meta: openraft09::SnapshotMeta {
+                    last_log_id: Some(old_log_id(7, 1)),
+                    last_membership: old_membership.clone(),
+                    snapshot_id: "7-1700000000".into(),
+                },
+                data: enc(&dump),
+            }),
+        )
+        .unwrap();
+
+        let mut log = LogStore::open(&dir.join(RAFT_DB)).unwrap();
+        let st = log.get_log_state().await.unwrap();
+        assert_eq!(st.last_purged_log_id, Some(log_id(4, 1)));
+        assert_eq!(st.last_log_id, Some(log_id(7, 1)));
+        let vote = log.read_vote().await.unwrap().unwrap();
+        assert!(vote.committed && vote.leader_id.node_id == 1);
+        assert_eq!(log.read_committed().await.unwrap(), Some(log_id(7, 1)));
+        let entries = log.try_get_log_entries(5..=7).await.unwrap();
+        assert!(matches!(entries[2].payload, EntryPayload::Membership(_)));
+
+        let mut sm = StateMachine::new(state, &dir);
+        let (applied, membership) = sm.applied_state().await.unwrap();
+        assert_eq!(applied, Some(log_id(7, 1)));
+        assert_eq!(membership.voter_ids().collect::<Vec<_>>(), vec![1, 2]);
+        let snap = sm.get_current_snapshot().await.unwrap().unwrap();
+        assert_eq!(snap.meta.last_log_id, Some(log_id(7, 1)));
+        // What 1.28 writes, 1.27 reads back (a downgrade is not planned,
+        // but a 1.27 follower installs a 1.28 leader's snapshot).
+        let built = sm.build().unwrap();
+        let back: old::StoredSnapshot =
+            dec(&std::fs::read(dir.join(SNAPSHOT_FILE)).unwrap()).unwrap();
+        assert_eq!(back.meta.last_log_id, Some(old_log_id(7, 1)));
+        assert_eq!(built.meta.last_membership.voter_ids().count(), 2);
+        drop(log);
+        drop(sm);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

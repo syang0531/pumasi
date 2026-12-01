@@ -67,7 +67,9 @@ fn op_name(op: &AdminOp) -> &'static str {
         SetWebhook(_) | RemoveWebhook { .. } => "change webhooks",
         TestWebhook { .. } => "test webhooks",
         HaStatus => "read the control plane replicas",
-        HaInvite { .. } | HaRemove { .. } => "change the control plane replicas",
+        HaInvite { .. } | HaRemove { .. } | HaStepDown { .. } => {
+            "change the control plane replicas"
+        }
         Backup { .. } => "back up the control plane",
         SetAccountPolicy { .. } => "set job policies",
         Confidential => "read the confidential tier",

@@ -1507,6 +1507,14 @@ pub enum AdminOp {
     /// Sets how the control plane keeps the private images it pulled.
     /// Answers like [`AdminOp::StoreSettings`] without a name.
     SetImageCache(crate::datasets::ImageCachePolicy),
+    // 1.28 from here.
+    /// Hands control plane leadership to another replica (`to`: its
+    /// endpoint id or a prefix; else the most up-to-date voting follower).
+    /// Answers with the replicas once another one leads
+    /// ([`AdminResponse::Ha`]); this replica follows from then on.
+    HaStepDown {
+        to: Option<String>,
+    },
 }
 
 /// The longest [`AdminOp::JobWait`] and [`AdminOp::LogsWait`] (1.19):

@@ -892,7 +892,7 @@ SCIM(1.12)을 켜면 ID 제공자(Entra ID, Okta)가 퇴사자를 Pumasi에 바�
 | 실행 대상 | `wasm32-wasip1` 모듈 또는 `wasm32-wasip2` 컴포넌트(1.16) | Linux OCI 이미지 | Linux OCI 이미지 |
 | 실행 위치 | 모든 노드 | `--allow-docker`로 시작한 노드만 (제공자는 초대에도 `--allow-docker` 필요) | `--allow-microvm`으로 시작한 노드 (제공자 포함) |
 | 격리 | Wasmtime 샌드박스, 모르는 코드도 안전 | 컨테이너, 내 기기나 믿는 사람끼리만 | 태스크마다 자기 커널을 가진 VM |
-| 네트워크 | 불가 | 기본 차단, `network = true`로 허용 | 기본 차단, `network = true`면 공인 주소에만, 목록(1.18)이면 목록에 있는 곳만 |
+| 네트워크 | 불가 | 기본 차단, `network = true`로 허용, 목록(1.27, Docker 엔진만)이면 목록에 있는 곳만 | 기본 차단, `network = true`면 공인 주소에만, 목록(1.18)이면 목록에 있는 곳만 |
 | GPU | `gpus = 1`(최대 8): WebGPU로 어떤 GPU든 (`--allow-webgpu` 노드, 실험) | `gpus = N`, `gpus = 0.5`(일부) 또는 `gpu = {...}` (NVIDIA, Linux의 AMD) | `gpus = N`, VFIO 패스스루 (Linux, 실험) |
 | 파일 | `/input`, `/output` | `/input`, `/output` | `/input`, `/output` |
 

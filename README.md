@@ -1902,7 +1902,7 @@ A job runs on one of three executors with the same file format and commands:
 | Runs | a `wasm32-wasip1` module or a `wasm32-wasip2` component (1.16) | any Linux OCI image | any Linux OCI image |
 | Where | every node | only nodes started with `--allow-docker` (providers also need an invite with `--allow-docker`) | nodes started with `--allow-microvm`, providers included |
 | Isolation | Wasmtime sandbox, safe for untrusted code | container, only for machines and people you trust | a VM with its own kernel per task |
-| Network | never | off by default, `network = true` to allow | off by default, `network = true` reaches public addresses only, a list (1.18) only what it names |
+| Network | never | off by default, `network = true` to allow, a list (1.27, Docker engine only) only what it names | off by default, `network = true` reaches public addresses only, a list (1.18) only what it names |
 | GPUs | `gpus = 1` (up to 8): any GPU through WebGPU (nodes with `--allow-webgpu`, experimental) | `gpus = N`, `gpus = 0.5` (part of one) or `gpu = {...}` (NVIDIA, AMD on Linux) | `gpus = N`, passed through with VFIO (Linux, experimental) |
 | Files | `/input`, `/output` | `/input`, `/output` | `/input`, `/output` |
 

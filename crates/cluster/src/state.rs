@@ -519,6 +519,11 @@ pub struct State {
     pub(crate) next_generation: u64,
     /// Agent binaries being rolled out, one per platform.
     pub(crate) rollout: Option<RolloutRecord>,
+    /// The agent protocol this control plane speaks: [`PROTOCOL_VERSION`],
+    /// or a newer stand-in in tests (1.28).
+    ///
+    /// [`PROTOCOL_VERSION`]: pumasi_proto::PROTOCOL_VERSION
+    pub(crate) protocol: u32,
     /// Nodes that refused or failed to install a release: the release's
     /// SHA-256 and why. Not offered that release again.
     pub(crate) upgrade_failures: HashMap<String, ([u8; 32], String)>,
@@ -635,6 +640,7 @@ impl State {
             cluster_id,
             key,
             store,
+            protocol: pumasi_proto::PROTOCOL_VERSION,
             policy: snap.policy.unwrap_or_default(),
             members: snap
                 .members

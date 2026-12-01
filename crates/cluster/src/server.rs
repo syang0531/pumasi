@@ -120,6 +120,11 @@ pub struct ClusterConfig {
     /// (1.28): the ones built into this binary. Empty (a build without a
     /// key): releases are taken unsigned, as before.
     pub release_keys: Vec<[u8; 32]>,
+    /// The agent protocol this control plane speaks:
+    /// [`PROTOCOL_VERSION`]. Tests stand in a newer one to upgrade across a
+    /// protocol change (1.28).
+    #[doc(hidden)]
+    pub protocol: u32,
     /// Wake a sleeping node (Wake-on-LAN) for work that has waited this
     /// long for a busy node. `None`: only for work no online node can run.
     pub wake_after: Option<Duration>,
@@ -166,6 +171,7 @@ impl ClusterConfig {
             insecure_test_tee: false,
             release_source: pumasi_proto::release::DEFAULT_RELEASE_SOURCE.into(),
             release_keys: pumasi_proto::signing::builtin_keys(),
+            protocol: PROTOCOL_VERSION,
             wake_after: Some(Duration::from_secs(600)),
             probe_every: Some(crate::net::DEFAULT_PROBE_EVERY),
             replica_repair_after: crate::replicas::DEFAULT_REPAIR_AFTER,
@@ -408,6 +414,7 @@ async fn start_services(shared: &Arc<Shared>, store: Store) -> Result<Arc<Inner>
         format!("version {}", pumasi_proto::version()),
         true,
     );
+    state.protocol = config.protocol;
     state.set_metrics_retention(config.metrics_retention);
     state.set_keep_metrics(config.keep_metrics);
     state.power.wake_after = config.wake_after;
@@ -1290,14 +1297,15 @@ async fn agent_session(shared: Arc<Shared>, conn: Connection) -> Result<()> {
         return Ok(());
     }
 
-    let verdict: Result<(Role, String)> = if hello.protocol_version > PROTOCOL_VERSION {
+    let speaks = inner.shared.config.protocol;
+    let verdict: Result<(Role, String)> = if hello.protocol_version > speaks {
         Err(anyhow::anyhow!(
-            "protocol version {} not supported (cluster speaks {PROTOCOL_VERSION}); upgrade the control plane first",
+            "protocol version {} not supported (cluster speaks {speaks}); upgrade the control plane first",
             hello.protocol_version
         ))
     } else if hello.protocol_version < MIN_AGENT_PROTOCOL {
         Err(anyhow::anyhow!(
-            "protocol version {} not supported (cluster speaks {MIN_AGENT_PROTOCOL} to {PROTOCOL_VERSION}); upgrade the agent",
+            "protocol version {} not supported (cluster speaks {MIN_AGENT_PROTOCOL} to {speaks}); upgrade the agent",
             hello.protocol_version
         ))
     } else {

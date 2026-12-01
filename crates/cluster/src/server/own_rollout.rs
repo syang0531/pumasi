@@ -84,15 +84,7 @@ impl Shared {
         let Some(inner) = self.active() else {
             return true;
         };
-        let view = inner.state().rollout_view();
-        !view.nodes.iter().any(|n| {
-            matches!(
-                n.state,
-                pumasi_proto::msg::UpgradeState::Waiting
-                    | pumasi_proto::msg::UpgradeState::Draining
-                    | pumasi_proto::msg::UpgradeState::Upgrading
-            )
-        })
+        inner.state().agents_settled()
     }
 
     /// What this replica answers [`ha::RaftReq::Version`] with.

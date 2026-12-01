@@ -3220,9 +3220,10 @@ async fn rollout_upgrades_opted_in_agents_and_refuses_forged_binaries() {
     assert_eq!(std::fs::read(&owner_exe).unwrap(), new);
     assert!(!owner_run.is_finished());
 
-    // A binary for another protocol needs --force.
+    // A binary for an older protocol needs --force (a newer one goes
+    // control plane first: `a_newer_protocol_upgrades_the_control_plane_first`).
     let mut other = release_file(&newer, "11.0.0");
-    other.protocol += 1;
+    other.protocol -= 1;
     let err = client
         .call(AdminOp::Rollout {
             files: vec![other],
@@ -3237,6 +3238,110 @@ async fn rollout_upgrades_opted_in_agents_and_refuses_forged_binaries() {
     owner_endpoint.close().await;
     provider_run.kill().await;
     client.close().await;
+    cluster.shutdown().await.unwrap();
+}
+
+/// 1.28: a release that speaks a newer protocol goes control plane first.
+/// The agents keep their binary while the control plane restarts into it
+/// (here: starts again speaking a stand-in newer protocol), and get it from
+/// the control plane once it speaks that protocol.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newer_protocol_upgrades_the_control_plane_first() {
+    init_tracing();
+    let dir = tempdir("c");
+    let cluster = start_cluster(dir.clone()).await.unwrap();
+    let client = admin(&cluster).await;
+    let exe = tempdir("bin").join("pumasi");
+    let old = b"pumasi binary, old build".to_vec();
+    std::fs::write(&exe, &old).unwrap();
+    let agent_dir = tempdir("a");
+    let node = upgradable("pc", agent_dir.clone(), exe.clone(), None).await;
+    let id = node.id().to_string();
+    let ticket = cluster
+        .create_join_ticket(Duration::from_secs(60), None)
+        .unwrap();
+    let run = spawn_join(node, ticket);
+    wait_online(&cluster, 1).await;
+
+    let next = pumasi_proto::PROTOCOL_VERSION + 1;
+    let version = "99.0.0-test";
+    let new = b"pumasi binary, next protocol".to_vec();
+    upload(&client, &new).await;
+    let mut file = release_file(&new, version);
+    file.protocol = next;
+
+    // Without a binary for the control plane: refused, it has to go first.
+    let mut elsewhere = file.clone();
+    elsewhere.target = if Target::host().os == "freebsd" {
+        Target::new("linux", "x86_64")
+    } else {
+        Target::new("freebsd", "x86_64")
+    };
+    let err = client
+        .call(AdminOp::Rollout {
+            files: vec![elsewhere],
+            force: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("has to go first"), "{err}");
+
+    // With it: the rollout starts, the agent waits, and the control plane
+    // may restart into it at once (the agents' turn comes after).
+    client
+        .call(AdminOp::Rollout {
+            files: vec![file.clone()],
+            force: false,
+        })
+        .await
+        .unwrap();
+    wait_upgrade_state(&client, &id, |n| n.state == UpgradeState::Waiting).await;
+    let mut own = None;
+    for _ in 0..100 {
+        own = cluster.own_upgrade(None);
+        if own.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(own.expect("the control plane has its binary").file.sha256, file.sha256);
+    cluster.may_restart(version).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!run.handle.is_finished(), "the agent upgraded before the control plane");
+    assert_eq!(std::fs::read(&exe).unwrap(), old);
+    let n = wait_upgrade_state(&client, &id, |_| true).await;
+    assert_eq!(n.state, UpgradeState::Waiting);
+
+    // The control plane "restarts" speaking the newer protocol: it still
+    // takes the agent's old one, and now offers it the release.
+    client.close().await;
+    run.kill().await;
+    cluster.shutdown().await.unwrap();
+    let mut config = ClusterConfig::new(dir);
+    config.name = "test-cluster".into();
+    config.net = NetMode::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    config.heartbeat = Duration::from_millis(200);
+    config.protocol = next;
+    let cluster = Cluster::start(config).await.unwrap();
+    let again = upgradable("pc", agent_dir, exe.clone(), None).await;
+    let endpoint = again.endpoint().clone();
+    let exit = tokio::time::timeout(
+        Duration::from_secs(30),
+        tokio::spawn(again.serve(cluster.addr(), None)),
+    )
+    .await
+    .expect("the agent did not upgrade after the control plane")
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        exit,
+        AgentExit::Upgraded {
+            version: version.into()
+        }
+    );
+    assert_eq!(std::fs::read(&exe).unwrap(), new);
+    endpoint.close().await;
     cluster.shutdown().await.unwrap();
 }
 

@@ -18,7 +18,6 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use pumasi_proto::{
-    PROTOCOL_VERSION,
     msg::{NodeUpgradeView, Role, RolloutView, ToAgent, UpgradeState},
     release::{MAX_BINARY_BYTES, Release, ReleaseFile, SignedRelease, Target, hex, is_older},
 };
@@ -93,13 +92,13 @@ impl State {
                 "bad binary for {}",
                 f.target
             );
-            if f.protocol != PROTOCOL_VERSION && !force {
+            if f.protocol < self.protocol && !force {
                 bail!(
-                    "the {} binary speaks protocol {}, this control plane {PROTOCOL_VERSION}: \
-                     its agents could not reconnect (they would roll back). Upgrade the \
-                     control plane first, or pass --force",
+                    "the {} binary speaks protocol {}, older than this control plane's {}: \
+                     not a release to roll out (pass --force to all the same)",
                     f.target,
-                    f.protocol
+                    f.protocol,
+                    self.protocol
                 );
             }
             ensure!(
@@ -107,6 +106,29 @@ impl State {
                 "the {} binary ({}) was not uploaded",
                 f.target,
                 hex(&f.sha256)
+            );
+        }
+        // 1.28: a newer protocol goes control plane first. The replicas
+        // restart into it one at a time while the agents keep their binary,
+        // and the control plane, which still accepts the old protocol,
+        // offers it to the agents once it speaks it.
+        if let Some(f) = files.iter().find(|f| f.protocol > self.protocol)
+            && !force
+        {
+            let host = Target::host();
+            ensure!(
+                files
+                    .iter()
+                    .any(|own| own.target == host && own.protocol >= f.protocol),
+                "the {} binary speaks protocol {}, this control plane {}: the control \
+                 plane has to go first, so include a binary for it ({host}), or pass --force",
+                f.target,
+                f.protocol,
+                self.protocol
+            );
+            ensure!(
+                canary.is_none(),
+                "a rollout to a newer protocol upgrades the control plane first, so it cannot start with canaries"
             );
         }
         let cluster = *self.key.public().as_bytes();
@@ -234,6 +256,40 @@ impl State {
         }
     }
 
+    /// Whether the rollout has a binary that speaks a newer protocol than
+    /// this control plane: the control plane goes first, and the agents
+    /// wait for a leader that speaks it (1.28).
+    pub fn control_plane_first(&self) -> bool {
+        self.rollout.as_ref().is_some_and(|r| {
+            r.releases
+                .iter()
+                .any(|r| r.file().protocol > self.protocol)
+        })
+    }
+
+    /// No agent draining for or installing the rollout, and none waiting
+    /// for it but those that wait for the control plane to go first.
+    pub fn agents_settled(&self) -> bool {
+        !self.nodes.iter().any(|(id, n)| {
+            let state = self.upgrade_state(id, n);
+            match state {
+                UpgradeState::Draining | UpgradeState::Upgrading => true,
+                UpgradeState::Waiting => !self.waits_for_control_plane(n),
+                _ => false,
+            }
+        })
+    }
+
+    /// The rollout's binary for this node speaks a newer protocol than the
+    /// control plane.
+    fn waits_for_control_plane(&self, n: &NodeRuntime) -> bool {
+        let target = Target::new(&n.info.os, &n.info.arch);
+        self.rollout
+            .as_ref()
+            .and_then(|r| r.release_for(&target))
+            .is_some_and(|r| r.file().protocol > self.protocol)
+    }
+
     pub(crate) fn upgrade_state(&self, id: &str, n: &NodeRuntime) -> UpgradeState {
         let target = Target::new(&n.info.os, &n.info.arch);
         let release = self.rollout.as_ref().and_then(|r| r.release_for(&target));
@@ -301,6 +357,10 @@ impl State {
         for (id, n) in &self.nodes {
             let state = self.upgrade_state(id, n);
             if !matches!(state, UpgradeState::Waiting | UpgradeState::Draining) {
+                continue;
+            }
+            // Its binary waits for the control plane to speak its protocol.
+            if self.waits_for_control_plane(n) {
                 continue;
             }
             // Not a canary of a canary rollout that has not passed yet.

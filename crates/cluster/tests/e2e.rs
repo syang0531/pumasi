@@ -124,6 +124,7 @@ fn agent_config(name: &str, slots: u32, dir: PathBuf) -> AgentConfig {
         bind: Some("127.0.0.1:0".parse().unwrap()),
         docker: None,
         microvm: None,
+        vm_dir: None,
         upgrade: None,
         corrupt_results: false,
         store_cache_bytes: None,
@@ -907,6 +908,7 @@ async fn provider(name: &str, slots: u32, dir: PathBuf, corrupt: bool) -> Agent 
         bind: Some("127.0.0.1:0".parse().unwrap()),
         docker: None,
         microvm: None,
+        vm_dir: None,
         upgrade: None,
         corrupt_results: corrupt,
         store_cache_bytes: None,
@@ -1437,6 +1439,7 @@ async fn docker_tasks_get_files_and_run_only_on_docker_nodes() {
         bind: Some("127.0.0.1:0".parse().unwrap()),
         docker: Some("docker".into()),
         microvm: None,
+        vm_dir: None,
         upgrade: None,
         corrupt_results: false,
         store_cache_bytes: None,
@@ -1630,6 +1633,7 @@ async fn microvm_jobs_run_on_an_invited_provider() {
         bind: Some("127.0.0.1:0".parse().unwrap()),
         docker: None,
         microvm: Some(vm),
+        vm_dir: None,
         upgrade: None,
         corrupt_results: false,
         store_cache_bytes: None,
@@ -2492,6 +2496,183 @@ async fn microvm_network_allow_lists_udp_and_egress() {
     cluster.shutdown().await.unwrap();
 }
 
+/// Where a test agent finds the microVM guest init, which relays Docker
+/// tasks' frames (1.27): `PUMASI_TEST_GUEST` (the binary) or the VM
+/// directory of the microVM tests.
+fn guest_dir() -> Option<PathBuf> {
+    if let Some(bin) = std::env::var_os("PUMASI_TEST_GUEST") {
+        let dir = tempdir("guest");
+        std::fs::copy(&bin, dir.join(pumasi_agent::microvm::GUEST_FILE)).expect("copy the guest");
+        return Some(dir);
+    }
+    let dir = PathBuf::from(std::env::var_os("PUMASI_TEST_VM_DIR")?);
+    dir.join(pumasi_agent::microvm::GUEST_FILE)
+        .is_file()
+        .then_some(dir)
+}
+
+/// Phase 43: a Docker job with an allow list goes through the agent's
+/// gateway, as a microVM's does: what it names answers over TCP and UDP,
+/// other names, addresses and a private address on the list do not, and
+/// the receipt carries the egress, signed by the node. On Linux this is
+/// the Docker engine; on the Windows runner, the Pumasi WSL distro's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn docker_network_allow_lists_and_egress() {
+    if !docker_available() {
+        eprintln!("skipping: docker is not available");
+        return;
+    }
+    let Some(guest) = guest_dir() else {
+        eprintln!("skipping: no guest init (set PUMASI_TEST_GUEST)");
+        return;
+    };
+    init_tracing();
+    let cluster = start_cluster(tempdir("c")).await.unwrap();
+    let client = admin(&cluster).await;
+    let rates = CuRates {
+        egress_gib: 1_000_000_000_000,
+        ..CuRates::default()
+    };
+    set_policy(
+        &client,
+        Policy {
+            rates,
+            hold_secs: 1,
+            verify_permille: 0,
+            ..Policy::default()
+        },
+    )
+    .await;
+    deposit(&client, "owner", 1_000_000).await;
+    let mut config = agent_config("docker-net", 2, tempdir("p"));
+    config.docker = Some("docker".into());
+    config.vm_dir = Some(guest);
+    let provider = Agent::new(config).await.unwrap();
+    let provider_id = provider.id().to_string();
+    // A provider whose invite allows Docker, so the egress is billed.
+    let ticket = cluster
+        .create_invite(
+            Duration::from_secs(60),
+            Some(1),
+            Some(Invite {
+                account: "bob".into(),
+                allow_docker: true,
+            }),
+        )
+        .unwrap();
+    let p = spawn_join(provider, ticket);
+    wait_online(&cluster, 1).await;
+    // The agent says its Docker takes allow lists after it is online; the
+    // node gets the `docker.net` label.
+    let mut labelled = false;
+    for _ in 0..100 {
+        labelled = cluster.status().nodes.iter().any(|n| {
+            n.id == provider_id
+                && n.labels
+                    .get("docker.net")
+                    .is_some_and(|v| v.iter().any(|v| v == "true"))
+        });
+        if labelled {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        labelled,
+        "no docker.net label: {:#?}",
+        cluster.status().nodes
+    );
+
+    let host_ip = std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|s| {
+            s.connect("8.8.8.8:80")?;
+            s.local_addr()
+        })
+        .map(|a| a.ip())
+        .expect("this host's address");
+    let listener = tokio::net::TcpListener::bind((host_ip, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let reached = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = reached.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((_s, _)) = listener.accept().await {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+
+    // `ip link` too: the container has the relay's card and loopback only.
+    let script = format!(
+        "wget -q -T 15 -O /dev/null http://example.com/ && echo tcp-allowed; \
+         timeout 10 nslookup example.com 8.8.8.8 >/dev/null 2>&1 && echo udp-allowed; \
+         wget -q -T 5 -O /dev/null http://example.org/ || echo name-denied; \
+         wget -q -T 5 -O /dev/null http://1.1.1.1/ || echo address-denied; \
+         timeout 5 nslookup example.com 1.1.1.1 >/dev/null 2>&1 || echo udp-denied; \
+         wget -q -T 3 -O /dev/null http://{host_ip}:{port}/ || echo private-blocked; \
+         ip -o link | grep -vc ': lo:'; \
+         ip link set eth0 down 2>/dev/null || echo cannot-change-card"
+    );
+    let mut sub = docker_job(&["sh", "-c", &script], vec![TaskInput::default()]);
+    sub.files.clear();
+    let d = sub.docker.as_mut().unwrap();
+    d.network = true;
+    sub.net = pumasi_proto::vmnet::NetSpec {
+        allow: pumasi_proto::vmnet::NetSpec::parse_list(&[
+            "example.com:80".to_string(),
+            "8.8.8.8:53".to_string(),
+            host_ip.to_string(),
+        ])
+        .unwrap(),
+        mbps: Some(50),
+    };
+    sub.limits.timeout_ms = 120_000;
+    sub.max_attempts = 1;
+    let id = match client.call(AdminOp::submit(sub.clone())).await.unwrap() {
+        AdminResponse::Submitted { id } => id,
+        other => panic!("unexpected {other:?}"),
+    };
+    let view = wait_job(&client, id, 600).await;
+    assert_eq!(view.summary.state, JobState::Succeeded, "{view:#?}");
+    let out = String::from_utf8_lossy(view.tasks[0].stdout.as_deref().unwrap_or_default());
+    assert_eq!(
+        out,
+        "tcp-allowed\nudp-allowed\nname-denied\naddress-denied\nudp-denied\nprivate-blocked\n1\ncannot-change-card\n",
+        "{view:#?}"
+    );
+    assert_eq!(
+        reached.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the container reached this host"
+    );
+    server.abort();
+
+    // The receipt: the node's signed figure, billed both ways.
+    let rs = client.receipts(id).await.unwrap();
+    assert_eq!(rs.len(), 1);
+    let r = &rs[0];
+    r.verify().unwrap();
+    let e = r.egress.as_ref().expect("an egress part on the receipt");
+    let usage = e.net.usage;
+    assert!(usage.rx_bytes > 500, "{usage:?}");
+    assert!(usage.tx_bytes > 50, "{usage:?}");
+    assert!(e.exact_ucu > 0);
+    assert_eq!(r.billing.amount, view.summary.cost);
+
+    // The helper containers are gone with the run.
+    let left = pumasi_agent::wsl_docker::docker_std_command("docker")
+        .args(["ps", "-aq", "--filter", "name=-net$"])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&left.stdout).trim().is_empty(),
+        "helper containers left: {}",
+        String::from_utf8_lossy(&left.stdout)
+    );
+
+    client.close().await;
+    p.kill().await;
+    cluster.shutdown().await.unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // Phase 8: private registry images
 // ---------------------------------------------------------------------------
@@ -2798,6 +2979,7 @@ async fn upgradable(name: &str, dir: PathBuf, exe: PathBuf, auto: Option<bool>) 
         bind: Some("127.0.0.1:0".parse().unwrap()),
         docker: None,
         microvm: None,
+        vm_dir: None,
         upgrade: Some(UpgradeConfig {
             exe,
             auto,

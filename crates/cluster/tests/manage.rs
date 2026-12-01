@@ -106,6 +106,7 @@ async fn spawn_agent(name: &str, slots: u32, ticket: JoinTicket) -> RunningAgent
         bind: Some("127.0.0.1:0".parse().unwrap()),
         docker: None,
         microvm: None,
+        vm_dir: None,
         upgrade: None,
         corrupt_results: false,
         store_cache_bytes: None,

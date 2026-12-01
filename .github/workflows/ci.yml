@@ -424,6 +424,45 @@ jobs:
           path: target/x86_64-unknown-linux-musl/release/pumasi-guest
           if-no-files-found: error
 
+  # Phase 43: Docker jobs with an allow list or a cap go through the
+  # agent's gateway: a helper container (the guest init in its relay mode)
+  # holds a TAP device in the network the task's container joins.
+  docker-net:
+    name: docker networks (linux)
+    needs: guest
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: docker-net
+      - uses: actions/download-artifact@v4
+        with:
+          name: pumasi-guest-x86_64
+          path: guest
+      - name: Allow list, UDP, a private address and egress, with the Docker engine
+        env:
+          PUMASI_TEST_GUEST: ${{ github.workspace }}/guest/pumasi-guest
+        run: |
+          chmod +x guest/pumasi-guest
+          cargo test -p pumasi-cluster --test e2e docker_network_allow_lists_and_egress -- --nocapture 2>&1 | tee user.txt
+          grep -q "test result: ok. 1 passed" user.txt
+          if grep -q "skipping" user.txt; then echo "skipped"; exit 1; fi
+      - name: The same with the agent run as root
+        env:
+          PUMASI_TEST_GUEST: ${{ github.workspace }}/guest/pumasi-guest
+        run: |
+          e2e=$(cargo test -p pumasi-cluster --test e2e --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .target.name == "e2e" and .executable != null) | .executable' | tail -n1)
+          sudo env PUMASI_TEST_GUEST="$PUMASI_TEST_GUEST" "$e2e" docker_network_allow_lists_and_egress --nocapture 2>&1 | tee root.txt
+          grep -q "test result: ok. 1 passed" root.txt
+          if grep -q "skipping" root.txt; then echo "skipped"; exit 1; fi
+
   # Phase 17: advisories, licenses and sources of every dependency
   # (deny.toml), and RustSec once more through cargo-audit
   # (.cargo/audit.toml carries the same justified ignores).
@@ -920,6 +959,7 @@ jobs:
   # virtualization lets WSL 2 go; then an agent runs Docker jobs on it.
   wsl-docker:
     name: wsl docker (windows)
+    needs: guest
     runs-on: windows-latest
     permissions:
       contents: read
@@ -933,6 +973,11 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: wsl-docker
+      # The guest init relays Docker tasks' frames (1.27).
+      - uses: actions/download-artifact@v4
+        with:
+          name: pumasi-guest-x86_64
+          path: guest
       - run: cargo build -p pumasi-cli
       - name: WSL on this runner
         shell: pwsh
@@ -993,6 +1038,18 @@ jobs:
         if: steps.setup.outputs.answer == 'yes'
         timeout-minutes: 30
         run: cargo test -p pumasi-cluster --test e2e docker_tasks_get_files_and_run_only_on_docker_nodes -- --nocapture
+      # 1.27: a Docker job with an allow list in the WSL distro, through
+      # the agent's gateway on Windows.
+      - name: A Docker job with an allow list in the WSL distro
+        if: steps.setup.outputs.answer == 'yes'
+        shell: bash
+        timeout-minutes: 30
+        env:
+          PUMASI_TEST_GUEST: ${{ github.workspace }}/guest/pumasi-guest
+        run: |
+          cargo test -p pumasi-cluster --test e2e docker_network_allow_lists_and_egress -- --nocapture 2>&1 | tee dn.txt
+          grep -q "test result: ok. 1 passed" dn.txt
+          if grep -q "skipping" dn.txt; then echo "skipped"; exit 1; fi
       # 1.17: `setup` puts back what someone changed by hand.
       - name: pumasi docker setup repairs the account and the task
         if: steps.setup.outputs.answer == 'yes'
@@ -1148,6 +1205,12 @@ jobs:
       - name: Control plane and remote API as services, restart, uninstall
         shell: bash
         run: scripts/ci/service-cluster.sh "$RUNNER_TEMP/b/pumasi-new$EXT" "$RUNNER_TEMP/svc-cluster"
+      # 1.27: the agent at sign-in, without administrator.
+      - name: A Windows agent without administrator (service install --user)
+        if: runner.os == 'Windows'
+        shell: bash
+        timeout-minutes: 20
+        run: scripts/ci/service-user-windows.sh "$RUNNER_TEMP/b/pumasi-new$EXT" "$RUNNER_TEMP/svc-user"
       - name: Control plane as a service upgrades itself, and rolls back a binary that dies at start
         shell: bash
         run: |

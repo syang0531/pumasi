@@ -171,6 +171,7 @@ async fn spawn_agent_with(
         bind: Some("127.0.0.1:0".parse().unwrap()),
         docker,
         microvm: None,
+        vm_dir: None,
         upgrade: None,
         corrupt_results: false,
         store_cache_bytes: None,

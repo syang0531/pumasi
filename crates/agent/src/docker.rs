@@ -64,6 +64,8 @@ pub struct DockerExecutor {
     /// Give NVIDIA graphics tasks Docker Desktop's `/usr/lib/wsl`
     /// (read-only), which it leaves out of `--gpus` containers.
     wsl_libs: bool,
+    /// Networks with allow lists and caps (1.27), or why there are none.
+    net: Result<crate::docker_net::DockerNet, String>,
 }
 
 impl DockerExecutor {
@@ -91,6 +93,25 @@ impl DockerExecutor {
     pub fn with_wsl_libs(mut self, on: bool) -> Self {
         self.wsl_libs = on;
         self
+    }
+
+    /// Gives tasks with an allow list or a cap the gateway (1.27), if this
+    /// daemon allows it; see [`crate::docker_net`]. `guest` is the microVM
+    /// guest init, which relays the frames.
+    pub async fn with_network(mut self, guest: Option<crate::microvm::GuestSource>) -> Self {
+        self.net = crate::docker_net::DockerNet::prepare(&self.bin, &self.label, guest)
+            .await
+            .map_err(|e| {
+                let why = format!("{e:#}");
+                info!("Docker tasks here get no allow lists: {why}");
+                why.chars().take(300).collect()
+            });
+        self
+    }
+
+    /// Whether Docker tasks here can have allow lists and caps, or why not.
+    pub fn net_status(&self) -> Result<(), String> {
+        self.net.as_ref().map(|_| ()).map_err(Clone::clone)
     }
 
     /// Checks that the Docker CLI works, the daemon answers, and it runs
@@ -156,6 +177,7 @@ impl DockerExecutor {
             pull_lock: Default::default(),
             cpu_cap: None,
             wsl_libs: false,
+            net: Err("not checked yet".into()),
         };
         exec.cleanup_stale().await;
         Ok(exec)
@@ -521,7 +543,26 @@ impl DockerExecutor {
             task.attempt,
             rand_u32()
         );
-        let mut args = create_args(&name, &self.label, spec, input, limits, self.cpu_cap);
+        // An allow list or a cap: the gateway, through a helper container
+        // whose network the task's joins (1.27). Removed (and waited for)
+        // once the task's container has stopped, before the result goes out.
+        let mut task_net = match &io.net {
+            Some(net) if spec.network => match &self.net {
+                Ok(n) => Some(n.start(&name, net.clone()).await?),
+                Err(why) => bail!("this node's Docker cannot take allow lists: {why}"),
+            },
+            _ => None,
+        };
+        let network = task_net.as_ref().map(|n| n.network_mode());
+        let mut args = create_args(
+            &name,
+            &self.label,
+            spec,
+            input,
+            limits,
+            self.cpu_cap,
+            network.as_deref(),
+        );
         let image_at = args.len() - 1 - spec.command.len() - input.args.len();
         let mut gpu_args = gpu_args(&io.gpus, &io.gpu_capabilities, self.wsl_libs);
         // A part of an NVIDIA GPU runs as an MPS client (1.16), when its
@@ -635,6 +676,10 @@ impl DockerExecutor {
             }
         };
         let usage = sampler.finish().await;
+        if let Some(n) = task_net.take() {
+            io.net_usage.set(n.usage());
+            n.close().await;
+        }
         if let Some(c) = &io.checkpoint
             && c.stop.delivered()
         {
@@ -1007,8 +1052,14 @@ fn create_args(
     input: &TaskInput,
     limits: &Limits,
     cpu_cap: Option<u32>,
+    network: Option<&str>,
 ) -> Vec<String> {
     let memory = limits.memory_bytes.max(MIN_MEMORY);
+    let network = match network {
+        Some(n) => n,
+        None if spec.network => "bridge",
+        None => "none",
+    };
     let mut a: Vec<String> = [
         "create",
         "--name",
@@ -1022,7 +1073,7 @@ fn create_args(
         "--workdir",
         "/input",
         "--network",
-        if spec.network { "bridge" } else { "none" },
+        network,
         "--memory",
         &format!("{memory}b"),
         "--memory-swap",
@@ -1572,7 +1623,7 @@ mod tests {
             cpu_millis: Some(1500),
             ..Default::default()
         };
-        let a = create_args("c1", "node", &spec, &input, &limits, None);
+        let a = create_args("c1", "node", &spec, &input, &limits, None, None);
         let joined = a.join(" ");
         assert!(joined.contains("--network none"));
         assert!(joined.contains("--memory 67108864b"));
@@ -1594,11 +1645,25 @@ mod tests {
             &TaskInput::default(),
             &Limits::default(),
             Some(2),
+            None,
         )
         .join(" ");
         assert!(joined.contains("--network bridge"));
         assert!(joined.contains("--gpus all"));
         assert!(joined.contains("--cpus 2.000"));
+        // An allow list (1.27): the helper's network, never the bridge.
+        let joined = create_args(
+            "c1",
+            "node",
+            &net,
+            &TaskInput::default(),
+            &Limits::default(),
+            None,
+            Some("container:c1-net"),
+        )
+        .join(" ");
+        assert!(joined.contains("--network container:c1-net"));
+        assert!(!joined.contains("bridge"));
     }
 
     #[test]

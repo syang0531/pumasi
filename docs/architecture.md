@@ -4874,6 +4874,105 @@ address. The JSON API has `GET`/`PATCH /api/v1/datasets/{name}/settings`,
 `GET`/`PATCH /api/v1/storage/settings`, `PUT /api/v1/storage/images` and
 `POST /api/v1/storage/prune`.
 
+## Phase 43: Windows and Docker networks, a user agent, service logs (1.27)
+
+Release 1.27 gives Docker jobs the allow lists, caps and billed egress
+microVM jobs have had since 1.18, runs the Windows agent at sign-in
+without administrator, and rotates every service's log. The agent's
+Docker networks are in `docker_net`, the relay in the guest init's
+`relay` module, the logs in the CLI's `logfile` and `eventlog`, and the
+user agent in `service::user_session`. The agent protocol stays 14 and its
+minor goes to 16 (`DOCKER_NET_MINOR`); the stored layout (7) is unchanged.
+
+### Docker networks through the gateway
+
+Docker's networks are all or nothing: a bridge reaches what the host
+reaches, its LAN included. A Docker run whose job has an allow list or a
+cap now uses the microVMs' user-space gateway instead (`microvm::net`),
+so the policy (public addresses only, never the host, never port 25, the
+list on top), the token buckets of the cap and the counting that goes on
+the receipt are the same code.
+
+The agent never touches the host's network for it, which is what lets
+the same path work with the Pumasi WSL distro (phase 27), where the
+agent is a Windows process and the containers live in a Linux VM only a
+hidden account may enter: everything goes through the Docker CLI.
+
+1. A helper container starts first: `docker run -i --rm --network none
+   --cap-drop ALL --cap-add NET_ADMIN --device /dev/net/tun
+   --log-driver none`, named after the task's container with `-net`.
+   Its image is the guest init alone (`docker import` of a one-file tar,
+   tagged `pumasi-net:<hash>` after the binary, made once per agent
+   version), and its entrypoint is the guest init's relay mode
+   (`pumasi-guest net-relay SPEC`).
+2. The relay makes a TAP device `eth0` (no offloads, so frames come whole
+   with their checksums, as from QEMU) in the container's namespace, sets
+   the guest's MAC, address, route and IPv6 when the host has it, writes
+   `nameserver 10.0.2.2` to `/etc/resolv.conf`, prints `PMNETUP\n`, and
+   then carries frames over its standard input and output in QEMU's
+   stream framing.
+3. The agent starts a gateway for the run's `NetSpec` and copies the
+   helper's output to it and its input back. Logging is off for the
+   helper, so frames are written nowhere.
+4. The task's container is created with `--network container:HELPER`. It
+   shares the helper's namespace, and with it the resolv.conf; it gets
+   Docker's default capabilities, without `NET_ADMIN`, so it cannot change
+   the card, and everything it sends reaches only the gateway.
+5. When the run ends the helper is removed with the container, and what
+   the gateway counted is signed by the node (`SignedNet`) for the
+   receipt, as for microVMs.
+
+At start (and whenever Docker comes back) the agent checks the daemon:
+Podman, Docker Desktop and rootless Docker are refused (Docker Desktop's
+VM is not Pumasi's, and a rootless daemon cannot hand containers the TUN
+device), a daemon of another CPU is refused (the guest init is the
+agent's CPU's), and a probe run of the helper (`net-relay --probe`) must
+make a device. The result goes to the control plane in
+`FromAgent::DockerNet` after each `FromAgent::Executors`. The control
+plane keeps it per connection (`NodeRuntime::docker_net`), gives the node
+the label `docker.net=true` when it worked, and places a Docker run with
+an allow list only there (`Refusal::DockerNet` says why not elsewhere);
+an `image` job with a list is no longer narrowed to microVMs, and runs as
+Docker where the node allows it. Jobs with `network = true` and no list
+or cap keep Docker's bridge.
+
+### The Windows agent without administrator
+
+`pumasi service install --user` on Windows writes `Pumasi agent` in the
+current user's `Run` key (`HKCU\...\CurrentVersion\Run`), which needs no
+administrator, unlike a Windows service or a scheduled task with a
+sign-in trigger. It names `pumasi --home HOME service run --role agent
+--user-session`: a small supervisor that frees the console Windows opens
+for it, writes `agent/user-session.pid`, and runs the agent in a child
+(`--user-child`) without a window. The child reads `agent.toml` like the
+service and exits with the restart code after an upgrade or a rollback;
+the supervisor starts it again from the same path, which then holds the
+new binary, and restarts it after a crash (three times an hour, then
+every ten minutes). `service uninstall`, `restart` and `set` leave
+`agent/user-session.stop`, which the child watches for, and end the
+process tree after the usual grace period if it is still there. Without
+`--user` or `--system`, the service commands use the user agent when it
+is the only one installed. Only the agent installs this way.
+
+### Service logs
+
+systemd services keep logging to the journal, which caps itself. The
+others write `HOME/logs/ROLE.log`, which grew without bound: launchd
+points the service's output there, and the Windows service writes it.
+Now every one rotates at 10 MiB (`PUMASI_LOG_MAX_MB`), keeping three old
+files (`ROLE.log.1` to `.3`): the Windows service and the user agent log
+through a writer that rotates before a write would pass the cap, and a
+launchd service moves its standard output and error onto a file of its
+own (`dup2`) that a thread swaps once it is past the cap. `pumasi
+service logs [ROLE] [-f] [-n N]` runs `journalctl` for systemd units and
+reads the file (and its rotated ones) elsewhere, following it across a
+rotation.
+
+On Windows the services also write the Application log, source `Pumasi`,
+with `eventcreate` (which registers the source the first time, as an
+administrator): started (1), stopped (2), upgraded (3), rolled back (4,
+a warning), failed (5, an error) and restarting with new settings (6).
+
 ## Not yet
 
 - Remote API: ACME has no DNS-01 (no wildcard certificates) and no
@@ -4896,7 +4995,8 @@ address. The JSON API has `GET`/`PATCH /api/v1/datasets/{name}/settings`,
   otherwise share memory on trust, and are Docker-only; vGPU is not
   handled.
 - MicroVM network: ICMP echo only (IPv4 only from Windows hosts); allow
-  lists and caps are microVM-only (not Docker); IPv6 only where the host has it; egress is
+  lists and caps for Docker only with the Docker engine (not Docker
+  Desktop, Podman or rootless Docker, 1.27); IPv6 only where the host has it; egress is
   the node's signed figure; Firecracker without QEMU has a network only
   when the agent runs as root.
 - Cluster management: WASM tasks are stopped without warning when they
@@ -4943,7 +5043,9 @@ address. The JSON API has `GET`/`PATCH /api/v1/datasets/{name}/settings`,
   model, "Internal review for 1.0"); no third-party audit yet.
 - Windows: Hyper-V HCS as a faster backend waits for real-PC timings
   (`scripts/windows/boot-times.ps1`), and binaries are unsigned until
-  SignPath Foundation approves the project (both unchanged in 1.17).
+  SignPath Foundation approves the project (both unchanged in 1.27). The
+  user agent (1.27) starts only at sign-in and may flash a console window
+  then.
 - The control plane upgrades itself only within one agent protocol (a
   protocol change still needs it upgraded by hand first), and the leader
   steps down by restarting (openraft 0.9 has no leadership transfer).

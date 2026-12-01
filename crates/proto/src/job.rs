@@ -327,8 +327,9 @@ pub struct DockerSpec {
     /// Replaces the image's default command. Task args are appended.
     pub command: Vec<String>,
     /// Allow outbound network access (default: none). Docker: the bridge
-    /// network. MicroVM: a network device that reaches only the internet
-    /// (never the host, its LAN or other private addresses).
+    /// network, or with an allow list or a cap the agent's gateway (1.27).
+    /// MicroVM: a network device that reaches only the internet (never the
+    /// host, its LAN or other private addresses).
     pub network: bool,
     /// Jobs from before phase 9 only: passed to `docker run --gpus`.
     /// Submissions now carry a [`GpuRequest`] instead.
@@ -463,8 +464,8 @@ pub struct JobSubmission {
     #[serde(skip)]
     pub gpu_ext: crate::gpu::GpuExt,
     // 1.18 from here, never on the wire inside a submission either.
-    /// A microVM network's allow list and bandwidth cap ([`JobExt`]
-    /// carries them).
+    /// The network's allow list and bandwidth cap ([`JobExt`] carries
+    /// them): microVMs since 1.18, Docker since 1.27.
     #[serde(skip)]
     pub net: crate::vmnet::NetSpec,
     // 1.21 from here, never on the wire inside a submission either.
@@ -525,8 +526,7 @@ impl JobSubmission {
         if self.executor != Executor::Image {
             return;
         }
-        if self.tier == Tier::Confidential || !self.net.is_empty() {
-            // Allow lists and caps are the microVM gateway's (1.18).
+        if self.tier == Tier::Confidential {
             self.executor = Executor::Microvm;
         } else if !self.gpu_capabilities.is_empty()
             || self.gpu_ext.share > 0
@@ -584,10 +584,11 @@ impl JobSubmission {
         }
         if !self.net.is_empty() {
             self.net.validate().context("network")?;
+            // Docker too since 1.27, on nodes whose agent runs them through
+            // its gateway.
             ensure!(
-                matches!(self.executor, Executor::Microvm | Executor::Image)
-                    && self.docker.as_ref().is_some_and(|d| d.network),
-                "network allow lists and caps are for microVM jobs with `network`"
+                self.executor.runs_images() && self.docker.as_ref().is_some_and(|d| d.network),
+                "network allow lists and caps are for image jobs with `network`"
             );
         }
         if let Some(g) = &self.gpu {
@@ -775,7 +776,9 @@ pub struct JobFile {
     /// Allow network access (docker and microvm executors). MicroVMs reach
     /// only the internet, never private addresses. A list (`["pypi.org:443",
     /// "*.pythonhosted.org"]`) or a table (`{ allow = [...], mbps = 20 }`)
-    /// narrows a microVM's network to what it names and caps it (1.18).
+    /// narrows the network to what it names and caps it: a microVM's since
+    /// 1.18, a Docker container's since 1.27 (on nodes whose agent runs
+    /// Docker networks through its gateway, label `docker.net`).
     #[serde(default)]
     pub network: NetworkField,
     /// GPUs each task needs (docker and microvm executors): a number, or
@@ -1335,10 +1338,6 @@ impl JobFile {
             "job".into()
         });
         let net = self.network.spec()?;
-        ensure!(
-            net.is_empty() || executor != Executor::Docker,
-            "network allow lists and caps are for microVMs: set executor = \"microvm\" (Docker's network is all or nothing)"
-        );
         let docker = docker_base.map(|image| DockerSpec {
             image,
             command,
@@ -1771,12 +1770,14 @@ mod tests {
                 .resolve(&dir)
                 .unwrap();
         assert!(cap_only.net.allow.is_empty() && cap_only.net.mbps == Some(5));
-        // Docker cannot narrow its network; an image job becomes a microVM.
+        // Docker takes allow lists too (1.27); an image job keeps either.
         let docker = JobFile::parse(
             "executor = \"docker\"\nimage = \"busybox\"\nnetwork = [\"pypi.org:443\"]",
         )
+        .unwrap()
+        .resolve(&dir)
         .unwrap();
-        assert!(docker.resolve(&dir).is_err());
+        assert!(docker.net.allows_name("pypi.org"));
         let mut image = JobFile::parse(
             "executor = \"image\"\nimage = \"busybox\"\nnetwork = [\"pypi.org:443\"]",
         )
@@ -1784,7 +1785,7 @@ mod tests {
         .resolve(&dir)
         .unwrap();
         image.narrow_executor();
-        assert_eq!(image.executor, Executor::Microvm);
+        assert_eq!(image.executor, Executor::Image);
         let empty =
             JobFile::parse("executor = \"microvm\"\nimage = \"busybox\"\nnetwork = []").unwrap();
         assert!(

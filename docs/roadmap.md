@@ -67,7 +67,7 @@ machines.
 | 39 | 1.23 | Dashboard: what is still CLI-only, and alerts pushed to the phone | done |
 | 40 | 1.24 | MicroVMs and old Intel Macs: warm guests with networks, snapshots, memory given back, fans | done |
 | 41 | 1.25 | GPUs: built-in GPU honeypots, what each task uses, GPU health | done |
-| 42 | 1.26 | File store: datasets as folders on your machine, retention, sharing between accounts | planned |
+| 42 | 1.26 | File store: datasets as folders on your machine, retention, sharing between accounts | done |
 | 43 | 1.27 | Windows and Docker networks: allow lists for Docker, an agent without administrator, service logs | planned |
 | 44 | 1.28 | Operations and supply chain: leadership transfer, signed releases, upgrades across protocols | planned |
 | 45 | 1.29 | Providers: honeypots without a pattern, deposits, the confidential tier's leftovers | planned |
@@ -1176,6 +1176,33 @@ on Linux and the WebClient service on Windows, prunes versions by
 retention, and reads a shared dataset from the other account (refused
 without the grant). By hand: the owner maps the store as a drive on a
 Windows PC and opens a job's output in Finder on the iMac.
+
+Done in 1.26.0 ([release notes](releases/v1.26.0.md),
+[details](architecture.md#phase-42-the-file-store-as-folders-retention-and-sharing-126)).
+What differs from the plan: WebDAV maps the store onto the S3 gateway's
+model, so a top-level folder is a dataset and every write (a file saved,
+renamed, copied or deleted) commits a new version that replaces the one
+the previous WebDAV or S3 write made, unless that one is pinned. What a
+dataset cannot hold (empty folders, locks, properties clients set) is
+kept in the dashboard's memory, so it goes when the dashboard restarts
+and is not shared between dashboards. `Depth: infinity` is answered one
+level deep. Sign-in takes a ticket as the password or an S3 key's id and
+secret (Windows' credential dialog limits password length, so `pumasi
+store mount --create-key` makes a key). The WebClient service needs
+`BasicAuthLevel` 2 for Basic over plain http, and davfs2 on newer kernels
+`buf_size 64` (its default buffer is smaller than the kernel's folder
+reads); `store mount` prints both. CI runs all five litmus suites,
+davfs2, rclone, S3-key sign-in, sharing and retention on Linux
+(`scripts/webdav.sh`), and `net use` through WebClient on the Windows 11
+(Arm) runner (`scripts/windows/webdav.ps1`; Windows Server's redirector
+needs a reboot after it is installed). The owner of a dataset is the account of
+its latest version (as billing already counted it); a write share's
+versions are recorded as the owner's. Shares and pins go with a
+dataset's last version, retention and the cache cap stay. The cluster's
+default retention, set with `pumasi store keep --default`, applies to
+datasets without their own; none means every version stays, as before.
+The image cache keeps its old defaults (32 images, 7 days) until the
+admin changes them, and adds an optional byte cap.
 
 ## 43. Windows and Docker networks: allow lists for Docker, an agent without administrator, service logs (1.27)
 

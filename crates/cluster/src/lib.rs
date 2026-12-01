@@ -9,6 +9,7 @@ pub mod canary;
 mod check;
 pub mod confidential;
 mod datasets;
+mod dsettings;
 pub mod energy;
 pub mod files;
 pub mod gpu;

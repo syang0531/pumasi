@@ -7,7 +7,9 @@
 //! `--store-cache` and `cache.account=10G` caps each account's share. The
 //! leader sends each connected agent of minor [`NET_MINOR`] its
 //! [`CachePolicy`] when it changes ([`ToAgent::Cache`]); the agent evicts
-//! (`agent/src/store.rs`).
+//! (`agent/src/store.rs`). Since 1.26 a dataset's `cache` setting caps
+//! how much of each node's cache its versions take
+//! ([`ToAgent::CacheDatasets`], agents of minor [`DATASET_CACHE_MINOR`]).
 
 use std::{
     collections::{BTreeSet, HashSet},
@@ -15,7 +17,7 @@ use std::{
 };
 
 use pumasi_proto::{
-    NET_MINOR,
+    DATASET_CACHE_MINOR, NET_MINOR,
     msg::ToAgent,
     store::{BlobHash, CACHE_ACCOUNT_LABEL, CACHE_LABEL, CachePolicy, MAX_CACHE_KEEP, parse_size},
 };
@@ -94,7 +96,9 @@ impl State {
         }
         self.mgmt.cache_tick = Some(Instant::now());
         let keep = self.queued_roots();
+        let groups = self.dataset_caches();
         let mut sends = Vec::new();
+        let mut ds_sends = Vec::new();
         for (id, n) in &self.nodes {
             if !n.online || n.tx.is_none() || self.node_minor(id) < NET_MINOR {
                 continue;
@@ -102,6 +106,14 @@ impl State {
             let p = self.cache_policy(id, &keep);
             if self.mgmt.cache_sent.get(id) != Some(&p) {
                 sends.push((id.clone(), p));
+            }
+            // Per dataset caps (1.26): an agent that never had any needs
+            // no empty list.
+            if self.node_minor(id) >= DATASET_CACHE_MINOR {
+                let had = self.mgmt.cache_ds_sent.get(id);
+                if had != Some(&groups) && !(had.is_none() && groups.is_empty()) {
+                    ds_sends.push(id.clone());
+                }
             }
         }
         for (id, p) in sends {
@@ -114,11 +126,22 @@ impl State {
                 self.mgmt.cache_sent.insert(id, p);
             }
         }
+        for id in ds_sends {
+            let sent = self
+                .nodes
+                .get(&id)
+                .and_then(|n| n.tx.as_ref())
+                .is_some_and(|tx| tx.send(ToAgent::CacheDatasets(groups.clone())).is_ok());
+            if sent {
+                self.mgmt.cache_ds_sent.insert(id, groups.clone());
+            }
+        }
     }
 
     /// A node's session ended: it gets its settings again when it is back.
     pub(crate) fn forget_cache_sent(&mut self, id: &str) {
         self.mgmt.cache_sent.remove(id);
+        self.mgmt.cache_ds_sent.remove(id);
     }
 }
 

@@ -594,3 +594,200 @@ async fn an_interrupted_download_resumes_where_it_stopped() {
     client.close().await;
     cluster.shutdown().await.unwrap();
 }
+
+/// A submitter ticket's client for `account`.
+async fn submitter(client: &AdminClient, account: &str) -> AdminClient {
+    let AdminResponse::AccessTicket { ticket, .. } = call(
+        client,
+        AdminOp::CreateAccess {
+            name: format!("{account} laptop"),
+            role: pumasi_proto::manage::AccessRole::Submitter {
+                account: account.into(),
+            },
+            ttl_secs: None,
+        },
+    )
+    .await
+    else {
+        panic!()
+    };
+    let t: pumasi_proto::ticket::AdminTicket = ticket.parse().unwrap();
+    AdminClient::connect(&t, NetMode::Local).await.unwrap()
+}
+
+async fn get_corpus(c: &AdminClient, dest: &Path) -> anyhow::Result<(u32, u64)> {
+    c.store_get(
+        StoreTarget::Dataset {
+            name: "corpus".into(),
+            version: None,
+        },
+        dest,
+        |_| {},
+    )
+    .await
+}
+
+/// 1.26: another account reads a dataset only once it is shared with it
+/// (downloads, listings, job mounts), writes to it only with a write
+/// share (the new version is the owner's), and retention prunes old
+/// versions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_datasets_and_retention() {
+    use pumasi_proto::datasets::{DatasetPatch, Keep};
+    init_tracing();
+    let cluster = Cluster::start(config(tempdir("share"))).await.unwrap();
+    let client = admin(&cluster).await;
+    let alice = submitter(&client, "alice").await;
+    let bob = submitter(&client, "bob").await;
+    let src = tempdir("share-src");
+    let file = |i: u64| {
+        let p = src.join(format!("f{i}.bin"));
+        write(&p, &data(i, 4096));
+        vec![(format!("f{i}.bin"), p)]
+    };
+    let (_, v) = alice
+        .store_put(&file(1), Some("corpus".into()), None, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(v.unwrap().account, "alice");
+    let dest = tempdir("share-get");
+    let mount_job = || {
+        let jobdir = tempdir("share-job");
+        let (mut sub, _) = load_job(
+            &jobdir,
+            r#"
+name = "read"
+module = "copy.wasm"
+args = ["corpus/f1.bin"]
+files = ["store:corpus/f1.bin"]
+"#,
+        );
+        sub.account = None;
+        sub
+    };
+
+    // Not shared: bob cannot see, download, mount or write it.
+    let err = get_corpus(&bob, &dest).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("not shared with bob"),
+        "{err:#}"
+    );
+    assert!(datasets(&bob, None).await.is_empty());
+    let err = bob
+        .call(AdminOp::Submit(Box::new(mount_job())))
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("not shared"), "{err:#}");
+    assert!(
+        bob.store_put(&file(2), Some("corpus".into()), None, |_| {})
+            .await
+            .is_err()
+    );
+    // Only the owner shares.
+    let share = |account: &str, write: bool| AdminOp::SetStoreSettings {
+        name: Some("corpus".into()),
+        patch: Box::new(DatasetPatch {
+            share: vec![(account.into(), Some(write))],
+            ..Default::default()
+        }),
+    };
+    assert!(bob.call(share("bob", false)).await.is_err());
+    call(&alice, share("bob", false)).await;
+
+    // Shared to read: bob reads it every way, still cannot write.
+    get_corpus(&bob, &dest).await.unwrap();
+    assert_eq!(std::fs::read(dest.join("f1.bin")).unwrap(), data(1, 4096));
+    let seen = datasets(&bob, None).await;
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].account, "alice");
+    match call(&bob, AdminOp::Submit(Box::new(mount_job()))).await {
+        AdminResponse::Submitted { .. } => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        bob.store_put(&file(2), Some("corpus".into()), None, |_| {})
+            .await
+            .is_err()
+    );
+    // Bob sees his share, not the others'.
+    call(&alice, share("carol", false)).await;
+    let AdminResponse::StoreSettings(view) = call(
+        &bob,
+        AdminOp::StoreSettings {
+            name: Some("corpus".into()),
+        },
+    )
+    .await
+    else {
+        panic!()
+    };
+    assert_eq!(view.datasets[0].settings.shares.len(), 1);
+    assert_eq!(view.datasets[0].owner, "alice");
+
+    // A write share: bob's versions are alice's (she pays for them).
+    call(&alice, share("bob", true)).await;
+    for i in 2..=4 {
+        let (_, v) = bob
+            .store_put(&file(i), Some("corpus".into()), None, |_| {})
+            .await
+            .unwrap();
+        let v = v.unwrap();
+        assert_eq!((v.version, v.account.as_str()), (i as u32, "alice"));
+    }
+
+    // Retention: keep two versions; bob cannot prune alice's dataset.
+    call(
+        &alice,
+        AdminOp::SetStoreSettings {
+            name: Some("corpus".into()),
+            patch: Box::new(DatasetPatch {
+                keep: Some(Some(Keep {
+                    versions: Some(2),
+                    days: None,
+                })),
+                ..Default::default()
+            }),
+        },
+    )
+    .await;
+    let prune = AdminOp::StorePrune {
+        name: Some("corpus".into()),
+        dry_run: false,
+    };
+    assert!(bob.call(prune.clone()).await.is_err());
+    match call(&alice, prune).await {
+        AdminResponse::Datasets(gone) => {
+            assert_eq!(
+                gone.iter().map(|d| d.version).collect::<Vec<_>>(),
+                vec![1, 2]
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    let mut left: Vec<u32> = datasets(&client, Some("corpus"))
+        .await
+        .iter()
+        .map(|d| d.version)
+        .collect();
+    left.sort();
+    assert_eq!(left, vec![3, 4]);
+
+    // Unshared: refused again.
+    call(
+        &alice,
+        AdminOp::SetStoreSettings {
+            name: Some("corpus".into()),
+            patch: Box::new(DatasetPatch {
+                share: vec![("bob".into(), None)],
+                ..Default::default()
+            }),
+        },
+    )
+    .await;
+    assert!(get_corpus(&bob, &dest).await.is_err());
+
+    for c in [alice, bob, client] {
+        c.close().await;
+    }
+    cluster.shutdown().await.unwrap();
+}

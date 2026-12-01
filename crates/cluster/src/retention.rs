@@ -4,8 +4,9 @@
 //! bound. Finished jobs submitted longer ago than the retention (default
 //! 30 days, `pumasi cluster start --keep-jobs`) are deleted, with the
 //! modules and file bundles no other job uses. Receipts, holds, the ledger
-//! and the audit log are kept; output datasets in the file store follow
-//! their own tags and quotas.
+//! and the audit log are kept. A job's own output dataset (`job-<id>`)
+//! goes with it since 1.26, except pinned versions; named output
+//! datasets follow their retention.
 
 use std::{collections::HashSet, time::Duration};
 
@@ -99,6 +100,8 @@ impl State {
         for h in &blobs {
             self.modules.remove(h);
         }
+        // Their own output datasets go with them (1.26), unless pinned.
+        self.expire_job_datasets(&gone);
         let n = gone.len();
         info!(
             "deleted {n} finished jobs submitted before {}",

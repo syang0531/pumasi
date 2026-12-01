@@ -1708,6 +1708,10 @@ impl Agent {
                     let store = self.node_store.clone();
                     tokio::spawn(async move { store.set_policy(*policy).await });
                 }
+                Ok(Some(ToAgent::CacheDatasets(groups))) => {
+                    let store = self.node_store.clone();
+                    tokio::spawn(async move { store.set_dataset_caps(groups).await });
+                }
                 Ok(Some(ToAgent::Hold { roots, sources })) => {
                     // In order: the lock in `hold` is taken before this
                     // returns to the next message.

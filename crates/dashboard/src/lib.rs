@@ -20,6 +20,7 @@ mod api;
 mod auth;
 mod backend;
 mod charts;
+mod dav;
 mod fmt;
 mod i18n;
 mod limit;
@@ -111,6 +112,8 @@ pub(crate) struct AppState {
     public_url: String,
     /// The S3 gateway's state (1.8).
     s3: s3::Gateway,
+    /// WebDAV's sign-ins, empty folders, locks and properties (1.26).
+    dav: dav::Dav,
 }
 
 pub(crate) type St = Arc<AppState>;
@@ -209,6 +212,7 @@ pub async fn start_on(listener: TcpListener, config: UiConfig) -> Result<Ui> {
         shared: limit::SharedLimits::default(),
         public_url,
         s3: s3::Gateway::default(),
+        dav: dav::Dav::default(),
     });
     let (fail_tx, fail_rx) = tokio::sync::mpsc::unbounded_channel();
     state.limiter.report_to(fail_tx);
@@ -362,7 +366,9 @@ fn router(state: St) -> Router {
         .route("/scim/v2", axum::routing::any(scim::handle))
         .route("/scim/v2/{*path}", axum::routing::any(scim::handle))
         // The S3 gateway (1.8) signs its own requests, also with `--api-only`.
-        .merge(s3::routes());
+        .merge(s3::routes())
+        // WebDAV (1.26) signs in with HTTP Basic, also with `--api-only`.
+        .merge(dav::routes());
     let app = if state.api_only {
         api
     } else {

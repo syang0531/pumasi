@@ -4741,6 +4741,139 @@ use read on a 1.24 replica without it. Built-in GPU honeypots and
 any agent with WebGPU, the CUDA one on any agent with the NVIDIA
 Container Toolkit.
 
+## Phase 42: the file store as folders, retention and sharing (1.26)
+
+Release 1.26 serves the file store over WebDAV, keeps dataset versions
+by a retention policy, lets an account share a dataset with others, caps
+each dataset's share of node caches and lets the admin set the private
+image cache. The shared types are in `pumasi_proto::datasets`; the
+control plane's code is in `dsettings` (with `access`, `datasets` and
+`retention`), the dashboard's WebDAV server in `dav` (with `dav::dom` for
+its XML) and the CLI's commands in `store_cmd`. The agent protocol stays
+14 and its minor goes to 15 (`DATASET_CACHE_MINOR`); the stored layout
+(7) is unchanged: settings live in a new table, `ds_settings`, and the
+image cache policy in the meta record `image_cache`.
+
+### Dataset settings
+
+`DatasetSettings` holds a dataset's retention (`Keep { versions, days }`),
+its cache cap in bytes, its pinned versions and its shares (`Share {
+account, write }`), keyed by dataset name in `ds_settings`; the row named
+`""` (no dataset can have that name) holds the cluster's default
+retention. Settings are by name rather than by version so they can be
+set ahead of a dataset (an admin, `cluster.toml`). `SetStoreSettings`
+takes a `DatasetPatch`: `keep` and `cache` as `Option<Option<_>>` (absent,
+clear, set), pins as `(version, on)` with `None` meaning the latest
+(resolved to a number before it is stored), shares as `(account,
+Some(write) | None)`. Sharing needs an existing dataset and an account
+other than the owner; at most 256 shares and 1,024 pins. When
+`remove_datasets` takes a dataset's last version, `forget_ds_settings`
+drops its shares and pins (a new dataset of the same name, perhaps
+another account's, starts private) and keeps retention and the cache
+cap. The owner is the account of the latest version (`dataset_owner`),
+as storage billing already counted it.
+
+### Retention
+
+`Keep::victims` takes a dataset's versions (number, creation time,
+pinned) and answers the ones to remove: those with `versions` newer
+versions, and those older than `days`; the latest version and pinned
+versions never. `keep_of` is the dataset's own `keep`, else the
+cluster's default, else every version (as before 1.26). `tick_retention`
+runs `prune_versions` once a minute when any retention is set; it goes
+through `remove_datasets`, so tags, replicas and billing follow as for a
+removal by hand, and the audit log records `store.prune` for `StorePrune`
+calls (not the tick). `expire_jobs` (`--keep-jobs`) now also calls
+`expire_job_datasets`, which removes the versions of `job-<id>` that job
+made, except pinned ones; a job that wrote to a named dataset leaves it
+alone. The S3 gateway's commit (`s3_commit`) keeps the version it
+replaces when that version is pinned.
+
+### Sharing
+
+`access::readable_dataset` lets a submitter at a dataset its account
+owns or one shared with it, and `writable_dataset` one it owns or holds
+a write share of, answering the owner's account: `StoreCommit` and
+`S3Commit` through a write share record the version as the owner's, who
+pays for it. Mounts in submissions (`own_mounts`), `StoreOpen`,
+`StoreFiles` and `StoreSettings` use the first; `SetStoreSettings` and
+`StorePrune` of a named dataset need the owner (or an admin). Downloads
+through a share bill egress to the reader's account. `scope_shared`
+filters a submitter's `Datasets` and `StoreSettings` answers to its own
+datasets and those shared with it, and hides the owner's other shares.
+Since S3 and WebDAV act as the ticket a key was made from, both follow.
+
+### WebDAV
+
+`dav::routes` serves `/dav` on every dashboard, `--api-only` too. A
+request signs in with HTTP Basic (or Bearer): a password that parses as
+a ticket is checked like the API's (`auth::identify`); otherwise the user
+name is taken as an S3 key id, and the dashboard signs a fixed string
+with SigV4 for that key and asks the control plane (`S3Auth`), since only
+the control plane holds key secrets. A sign-in is cached for four
+minutes (`LOGIN_TTL`) by a hash of the header and signed in again when
+the control plane forgets its credential (`Cred::relogin`); failures
+count against the client's address as the dashboard's do, and an
+unauthenticated request gets `401` with `WWW-Authenticate: Basic`.
+
+Paths map onto the S3 gateway's model: `/dav/` lists the datasets the
+caller may read, `/dav/NAME/` is the latest version's files, folders are
+the paths between. Reads (`GET`, `HEAD`, ranges, `PROPFIND` with Depth 0
+or 1; `infinity` is answered as 1) use the gateway's cached listings;
+writes (`PUT`, `DELETE`, `COPY`, `MOVE`) build the new listing and commit
+it with `s3::commit`, which replaces the version the gateway's previous
+write made unless pinned, so saving a file repeatedly does not pile up
+versions. A top-level `MKCOL` makes an empty dataset; `DELETE` of a
+top-level folder removes the dataset unless a version is pinned. What a
+dataset cannot hold stays in the dashboard's memory (at most 100,000 of
+each): empty folders (24 hours without files, and the folder a delete or
+move emptied), locks (`LOCK`/`UNLOCK`, exclusive and shared, depth 0 or
+infinity, at most an hour, refreshed through `If`; a lock on an unmapped
+URL makes an empty file) and dead properties (`PROPPATCH`, any namespace
+but `DAV:`, written back with the namespaces they need by `dav::dom`).
+`If` headers (tagged and untagged lists, `Not`, lock tokens and ETags)
+are evaluated before writes (`412`), and a write to a locked resource
+without its token is refused (`423`). macOS's `._*` and `.DS_Store` files
+are answered as written and dropped. `OPTIONS` says `DAV: 1, 2` and
+`MS-Author-Via: DAV` (Office and the Windows redirector want both).
+`scripts/webdav.sh` runs litmus's basic, copymove, props, locks and http
+suites against it, mounts it with davfs2 (whose 16 KiB buffer is too
+small for newer kernels' 32 KiB reads: `buf_size 64`), copies with
+rclone, and checks sharing and retention end to end;
+`scripts/windows/webdav.ps1` maps it with `net use` through the WebClient
+service (with `BasicAuthLevel` 2 for Basic over plain http) on the
+Windows 11 Arm runner, whose WebClient is built in.
+`pumasi store mount` prints those steps for the OS it runs on, with an
+S3 key (`--create-key`) for Windows, whose credential dialog limits
+password length.
+
+### Cache caps and the image cache
+
+`dataset_caches` lists each dataset with a cache cap and its versions'
+collections; `tick_caches` sends the list as `ToAgent::CacheDatasets` to
+agents of minor 15 when it changes (and not at all to one that never had
+any). The agent's `Policy::datasets` adds a step to `eviction_order`
+after the per-account one: a dataset over its cap loses its idle
+collections oldest first. `ImageCachePolicy { max_images, max_bytes,
+days }` replaces 1.18's fixed 32 images and 7 days; `files::prune_images`
+reads it (sizes from the blob store for `max_bytes`) and
+`set_image_policy` prunes at once when it changes.
+
+### cluster.toml, the CLI and the dashboard
+
+`[datasets.NAME]` takes `keep` (a table or the CLI's text), `cache` (a
+size), `share` and `share_write` (accounts). `pumasi apply` reads each
+listed dataset's settings, sends the difference (`DatasetApply::patch`,
+which unshares accounts no longer listed) and leaves datasets not listed
+alone. The CLI has `store keep|pin|unpin|share|unshare|cache|settings|
+prune|images|mount`. The dashboard's dataset page shows the owner,
+retention, cache cap, pins (with Pin and Unpin per version) and shares
+with forms for the owner; the storage page has the default retention,
+the image cache and every dataset with settings (admins) and the WebDAV
+address. The JSON API has `GET`/`PATCH /api/v1/datasets/{name}/settings`,
+`GET`/`PATCH /api/v1/storage/settings`, `PUT /api/v1/storage/images` and
+`POST /api/v1/storage/prune`.
+
 ## Not yet
 
 - Remote API: ACME has no DNS-01 (no wildcard certificates) and no
@@ -4749,8 +4882,12 @@ Container Toolkit.
   admin ticket, and a crash can lose their last 2 seconds; a job can go
   over its CU cap by the runs under way when it reached it.
 
-- File store: cache quotas are per node and per account (labels), not
-  per dataset; the image cache keeps 32 images for a week.
+- File store: WebDAV keeps empty folders, locks and properties clients
+  set in the dashboard's memory (gone when it restarts, not shared
+  between two dashboards); a WebDAV write rewrites the whole dataset
+  version's listing, so a folder of many thousands of files written one
+  by one is slow; shares are per dataset, not per folder, and a dataset
+  that loses its last version loses its shares and pins.
 - GPUs: Intel and Apple GPUs are used only through WebGPU; AMD GPUs are
   measured and challenged over WebGPU, so an agent without a WebGPU
   adapter for them (no Vulkan driver) still estimates them; passthrough is

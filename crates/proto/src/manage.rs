@@ -1420,6 +1420,49 @@ pub struct ApplySpec {
     /// applied.
     #[serde(skip)]
     pub energy: Vec<(String, crate::energy::NodeEnergy)>,
+    /// 1.26, never on the wire inside the spec: `pumasi apply` sends each
+    /// dataset's retention, cache cap and shares with
+    /// [`AdminOp::SetStoreSettings`](crate::msg::AdminOp) once the rest is
+    /// applied.
+    #[serde(skip)]
+    pub datasets: Vec<(String, DatasetApply)>,
+}
+
+/// What `[datasets.NAME]` of a `cluster.toml` sets (1.26): retention
+/// (`None`: the cluster's default), the cache cap and exactly these
+/// shares. Pins are left as they are.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DatasetApply {
+    pub keep: Option<crate::datasets::Keep>,
+    pub cache: Option<u64>,
+    pub shares: Vec<crate::datasets::Share>,
+}
+
+impl DatasetApply {
+    /// The change from `cur` to this, or `None` when there is none.
+    pub fn patch(
+        &self,
+        cur: &crate::datasets::DatasetSettings,
+    ) -> Option<crate::datasets::DatasetPatch> {
+        let mut p = crate::datasets::DatasetPatch::default();
+        if cur.keep != self.keep {
+            p.keep = Some(self.keep);
+        }
+        if cur.cache != self.cache {
+            p.cache = Some(self.cache);
+        }
+        for s in &cur.shares {
+            if !self.shares.iter().any(|x| x.account == s.account) {
+                p.share.push((s.account.clone(), None));
+            }
+        }
+        for s in &self.shares {
+            if cur.share_of(&s.account) != Some(s) {
+                p.share.push((s.account.clone(), Some(s.write)));
+            }
+        }
+        (!p.is_empty()).then_some(p)
+    }
 }
 
 /// What an `apply` has beyond [`ApplySpec`]'s wire layout and
@@ -1640,6 +1683,9 @@ pub struct ClusterFile {
     // 1.15.
     #[serde(default)]
     pub silences: BTreeMap<String, SilenceFile>,
+    // 1.26.
+    #[serde(default)]
+    pub datasets: BTreeMap<String, crate::datasets::DatasetFile>,
 }
 
 /// `[silences.NAME]` (1.15).
@@ -2307,6 +2353,19 @@ impl ClusterFile {
                 nodes,
                 comment: f.comment,
             });
+        }
+        for (name, d) in self.datasets {
+            crate::store::validate_dataset_name(&name)
+                .with_context(|| format!("dataset {name}"))?;
+            let (keep, cache, shares) = d.settings().with_context(|| format!("dataset {name}"))?;
+            spec.datasets.push((
+                name,
+                DatasetApply {
+                    keep,
+                    cache,
+                    shares,
+                },
+            ));
         }
         for (name, w) in self.webhooks {
             let url = match (w.url, w.url_env) {

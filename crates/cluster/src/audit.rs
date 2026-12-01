@@ -740,6 +740,7 @@ pub fn describe(op: &AdminOp) -> Option<(&'static str, String, String)> {
         | ScoreHistory { .. }
         | PushKey
         | GpuHealth
+        | StoreSettings { .. }
         | AlertsKnown { .. }
         | ScimView => return None,
         // Unwrapped before anything looks at it.
@@ -772,6 +773,22 @@ pub fn describe(op: &AdminOp) -> Option<(&'static str, String, String)> {
             node.clone(),
             format!("{executor}{}", if *gpu { " on a GPU" } else { "" }),
         ),
+        SetStoreSettings { name, patch } => (
+            "store.settings",
+            name.clone().unwrap_or_else(|| "(default)".into()),
+            patch.describe(),
+        ),
+        StorePrune { name, dry_run } => {
+            if *dry_run {
+                return None;
+            }
+            (
+                "store.prune",
+                name.clone().unwrap_or_else(|| "every dataset".into()),
+                none(),
+            )
+        }
+        SetImageCache(p) => ("store.image_cache", none(), p.describe()),
         GpuCordon { node, gpu, cordon } => (
             if *cordon {
                 "gpu.cordon"

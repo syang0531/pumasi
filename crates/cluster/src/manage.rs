@@ -139,6 +139,8 @@ pub(crate) struct Mgmt {
     pub report_net: HashMap<TaskRef, pumasi_proto::receipt::SignedNet>,
     /// The cache settings each node was sent last (1.18).
     pub cache_sent: HashMap<String, pumasi_proto::store::CachePolicy>,
+    /// The dataset cache caps each node was sent last (1.26).
+    pub cache_ds_sent: HashMap<String, Vec<pumasi_proto::datasets::DatasetCache>>,
     /// When the queue's mounts were last looked at for them.
     pub cache_tick: Option<std::time::Instant>,
 }

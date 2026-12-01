@@ -193,6 +193,8 @@ pub(crate) struct FileState {
     pub billed_unix: u64,
     pub bill_every: Duration,
     pub last_bill_check: Option<Instant>,
+    /// Retention, pins, shares and cache caps (1.26).
+    pub settings: crate::dsettings::SettingsState,
 }
 
 impl Default for FileState {
@@ -211,6 +213,7 @@ impl Default for FileState {
             billed_unix: 0,
             bill_every: Duration::from_secs(3600),
             last_bill_check: None,
+            settings: Default::default(),
         }
     }
 }
@@ -304,6 +307,7 @@ impl State {
             Some(b) => u64::from_le_bytes(b.try_into().unwrap_or([0; 8])),
             None => now_unix(),
         };
+        self.load_ds_settings()?;
         for job in self.jobs.values_mut() {
             // Pulls in flight died with the restart; they start again.
             job.meta
@@ -1028,6 +1032,7 @@ impl State {
         }
         if self.dataset(name, None).is_err() {
             self.forget_replication(name);
+            self.forget_ds_settings(name);
         }
         Ok(out)
     }
@@ -1235,5 +1240,6 @@ impl State {
             self.store_cmd(StoreCmd::Untag(files::up_tag(&root)));
         }
         self.bill_storage();
+        self.tick_retention();
     }
 }
